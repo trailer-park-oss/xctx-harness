@@ -1,0 +1,97 @@
+# Work items
+
+Rust workspace: `crates/hypo-core` (hypomnema port + `hypo` CLI) and `crates/harness` (coding harness).
+Sizes: S < half a day, M ~1-2 days, L > 2 days. Priority: P0 safety/correctness, P1 usability, P2 capability.
+
+## Done
+
+- [x] Port of hypomnema core: parsers (Cursor, Claude, Claude UI, Codex, Copilot), SQLite store, session search, redaction, resume command. Verified record-id parity with Python on 14 days of real transcripts.
+- [x] `hypo` CLI: `sync`, `search`, `recent`, `resume`.
+- [x] Minimal harness: Anthropic client, agent loop, tools (`read_file`, `write_file`, `edit_file`, `bash`, `memory_search`), y/N approvals, session JSONL log indexed as the `Harness` source, recent-sessions context in the system prompt.
+
+## P0: safety and correctness
+
+### H-1 Bash timeout and Ctrl-C cancel (S-M)
+Why: a hung command blocks the session; Ctrl-C kills the whole process.
+Scope: `harness/src/tools.rs` (`bash`), `harness/src/agent.rs`, `harness/src/main.rs`.
+- [ ] `bash` has a timeout (default 120 s, `--bash-timeout`), kills the whole process group, returns partial output plus `[timed out after Ns]`.
+- [ ] Ctrl-C during a tool call or model call aborts the current turn and returns to the `>` prompt; a second Ctrl-C at the prompt exits.
+- [ ] No orphaned child processes after a timeout or cancel (checked with a `sleep 300` child).
+
+### H-2 Retries with backoff (S)
+Why: any 429, 5xx, or network blip ends the turn today.
+Scope: `harness/src/llm.rs`.
+- [ ] Retry on network errors and statuses 408, 429, 500, 502, 503, 529: exponential backoff from 2 s, max 3 retries, honor `retry-after`.
+- [ ] No retry on other 4xx (auth, bad request, retired model); the API message is shown as now.
+- [ ] A notice on stderr per retry. Tested with the mock server returning 429 then 200.
+
+### H-3 Permission modes and sandbox (M-L)
+Why: `--yes` is all-or-nothing, and nothing limits what `bash` or file tools can touch.
+Scope: `harness/src/tools.rs`, `harness/src/main.rs`, new `harness/src/policy.rs`.
+- [ ] Replace `--yes` with modes: `ask` (default), `read-only`, `auto`.
+- [ ] `write_file` and `edit_file` limited to the working directory unless approved.
+- [ ] Optional allow/deny rules for `bash` commands.
+- [ ] Run `bash` in a sandbox (macOS `sandbox-exec`, or a container) with write access limited to the working directory; documented limits.
+- [ ] Denied actions return a clear error to the model.
+
+## P1: usability
+
+### H-4 Streaming (M)
+Depends on: H-1 (cancel).
+Scope: `harness/src/llm.rs`, `harness/src/agent.rs`.
+- [ ] Request `stream: true`, parse SSE events, print text deltas as they arrive.
+- [ ] Assemble `tool_use` blocks from `input_json_delta` events; handle `stop_reason`.
+- [ ] Ctrl-C aborts the stream cleanly.
+
+### H-5 Context compaction (M-L)
+Depends on: H-6 (stable message format).
+Scope: new `harness/src/compaction.rs`, `harness/src/agent.rs`.
+- [ ] Estimate token usage from the API response `usage` field.
+- [ ] When near the model limit, summarize older messages with the model and keep the most recent messages verbatim.
+- [ ] Never split a `tool_use` from its `tool_result`.
+- [ ] Persist the compaction in the session log.
+
+### H-6 Full transcript logging and resume (M)
+Scope: `harness/src/session.rs`, `harness/src/main.rs`, `hypo-core/src/parse.rs`.
+- [ ] Log every message block including tool calls and results, with a schema version.
+- [ ] Keep `role` and `text` lines for user/assistant text so the `Harness` parser and the Python version still work.
+- [ ] `harness --resume <session-id-prefix>` restores `messages`.
+- [ ] Tool output in the log is redacted.
+
+### H-7 Project instruction files (S)
+Scope: `harness/src/main.rs` (`system_prompt`).
+- [ ] Read `AGENTS.md` / `CLAUDE.md` from the working directory up to the git root.
+- [ ] Size cap, and a startup line listing which files were loaded.
+
+### H-8 Memory search at scale (M)
+Why: `search` loads every row on each query.
+Scope: `hypo-core/src/store.rs`, `hypo-core/src/search.rs`.
+- [ ] SQLite FTS5 index kept in sync with `activity`.
+- [ ] Query filtered in SQL first, ranked in Rust.
+- [ ] Typo-tolerant tier (parity with Python `search_memories`).
+- [ ] Benchmarked on the real database before and after.
+
+## P2: capability
+
+### H-9 Subagents, parallel read-only tools (L)
+- [ ] Run independent `read_file` / `memory_search` calls from one model reply in parallel.
+- [ ] `task` tool that runs a subagent with its own context and returns a summary.
+
+### H-10 MCP client (L)
+- [ ] Start MCP servers from config, expose their tools to the model, route calls and approvals through the H-3 policy.
+
+### H-11 More providers (M)
+- [ ] `Provider` trait in `llm.rs`; OpenAI-compatible implementation (also covers local servers).
+
+## Quality and port parity
+
+### Q-1 Parity check in the repo (S)
+- [ ] Turn the ad-hoc Python vs Rust comparison into a script (record ids plus session ids over N days).
+- [ ] Parser fixtures per source (Cursor, Claude, Codex, Copilot, Harness) as unit tests.
+
+### Q-2 Agent loop integration test (S)
+- [ ] In-repo mock Anthropic server; test the loop end to end: tool call, denied approval, tool error, retry (after H-2).
+
+### Q-3 Not yet ported from `hypomnema.py` (L, split as needed)
+- [ ] Vector search (Ollama embeddings), reports (standup, summary, blockers), Jira source, interactive picker TUI, handoff editing, fresh-session launch.
+- [ ] Decide per feature whether it lives in `hypo-core`, the `hypo` CLI, or the harness.

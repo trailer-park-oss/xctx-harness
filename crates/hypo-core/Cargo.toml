@@ -1,0 +1,16 @@
+[package]
+name = "hypo-core"
+version.workspace = true
+edition.workspace = true
+description = "Local memory of AI coding sessions: parse transcripts, index in SQLite, search."
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.45"
+clap = { version = "4.6.10", features = ["derive"] }
+glob = "0.3.4"
+regex = "1.13.2"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
