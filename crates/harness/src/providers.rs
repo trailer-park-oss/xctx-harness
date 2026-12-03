@@ -11,8 +11,8 @@ use pi_ai::auth::oauth::builtin_oauth;
 use pi_ai::auth::resolve::AuthResolver;
 use pi_ai::auth::store::FileCredentialStore;
 use pi_ai::auth::{
-    AuthError, AuthEvent, AuthInteraction, AuthPrompt, AuthResult, Credential, CredentialStore, LoginOptions,
-    UpdateFn,
+    AuthError, AuthEvent, AuthInteraction, AuthPrompt, AuthResult, Credential, CredentialStore,
+    LoginOptions, UpdateFn,
 };
 use pi_ai::{Model, ModelRegistry};
 use tokio::runtime::{Builder, Runtime};
@@ -49,9 +49,14 @@ pub fn resolver(registry: &ModelRegistry) -> AuthResolver {
 }
 
 pub fn login(provider: &str) -> Result<()> {
-    let oauth = builtin_oauth(provider).with_context(|| format!("no login flow for provider `{provider}`"))?;
+    let oauth = builtin_oauth(provider)
+        .with_context(|| format!("no login flow for provider `{provider}`"))?;
     let runtime = runtime()?;
-    let credential = runtime.block_on(oauth.login(&Terminal, &LoginOptions::default(), CancellationToken::new()))?;
+    let credential = runtime.block_on(oauth.login(
+        &Terminal,
+        &LoginOptions::default(),
+        CancellationToken::new(),
+    ))?;
     let store = credentials();
     let update: UpdateFn = Box::new(move |_| {
         let stored = Credential::OAuth(credential);
@@ -82,10 +87,21 @@ impl AuthInteraction for Terminal {
                     .ok_or_else(|| AuthError::other("Invalid selection"))?;
                 Ok(options[choice - 1].id.clone())
             }
-            AuthPrompt::Text { message, placeholder }
-            | AuthPrompt::Secret { message, placeholder }
-            | AuthPrompt::ManualCode { message, placeholder } => {
-                let hint = placeholder.map(|hint| format!(" ({hint})")).unwrap_or_default();
+            AuthPrompt::Text {
+                message,
+                placeholder,
+            }
+            | AuthPrompt::Secret {
+                message,
+                placeholder,
+            }
+            | AuthPrompt::ManualCode {
+                message,
+                placeholder,
+            } => {
+                let hint = placeholder
+                    .map(|hint| format!(" ({hint})"))
+                    .unwrap_or_default();
                 read_line(&format!("{message}{hint}: "))
             }
         }
@@ -99,10 +115,16 @@ impl AuthInteraction for Terminal {
                     eprintln!("{instructions}");
                 }
             }
-            AuthEvent::DeviceCode { user_code, verification_uri, .. } => {
+            AuthEvent::DeviceCode {
+                user_code,
+                verification_uri,
+                ..
+            } => {
                 eprintln!("Open {verification_uri} and enter code {user_code}");
             }
-            AuthEvent::Info { message, .. } | AuthEvent::Progress { message } => eprintln!("{message}"),
+            AuthEvent::Info { message, .. } | AuthEvent::Progress { message } => {
+                eprintln!("{message}")
+            }
         }
     }
 }
@@ -110,7 +132,10 @@ impl AuthInteraction for Terminal {
 fn read_line(prompt: &str) -> AuthResult<String> {
     eprint!("{prompt}");
     let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line).map_err(|error| AuthError::other(error.to_string()))?;
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|error| AuthError::other(error.to_string()))?;
     if line.is_empty() {
         return Err(AuthError::Cancelled);
     }

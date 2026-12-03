@@ -6,8 +6,8 @@ use futures::StreamExt;
 use pi_ai::auth::ResolvedAuth;
 use pi_ai::auth::resolve::{AuthOverrides, AuthResolver};
 use pi_ai::{
-    AssistantMessage, AssistantMessageEvent, ContentBlock, Context, Message, Model, StopReason, StreamOptions, Tool,
-    ToolCall, ToolResultMessage,
+    AssistantMessage, AssistantMessageEvent, ContentBlock, Context, Message, Model, StopReason,
+    StreamOptions, Tool, ToolCall, ToolResultMessage,
 };
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -27,7 +27,11 @@ pub struct Llm {
 impl Llm {
     /// Fails now, not on the first prompt, when the model's provider has no credentials.
     pub fn new(model: Model, resolver: AuthResolver) -> Result<Self> {
-        let llm = Self { runtime: providers::runtime()?, resolver, model };
+        let llm = Self {
+            runtime: providers::runtime()?,
+            resolver,
+            model,
+        };
         llm.runtime.block_on(llm.auth())?;
         Ok(llm)
     }
@@ -81,7 +85,13 @@ impl Llm {
         });
         let message = message?;
         if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
-            bail!("{}", message.error_message.as_deref().unwrap_or("model request failed"));
+            bail!(
+                "{}",
+                message
+                    .error_message
+                    .as_deref()
+                    .unwrap_or("model request failed")
+            );
         }
         let content = message
             .content
@@ -121,7 +131,9 @@ fn to_messages(messages: &[Value], model: &Model) -> Vec<Message> {
                         converted.push(Message::ToolResult(ToolResultMessage {
                             tool_name: names.get(&id).cloned().unwrap_or_default(),
                             tool_call_id: id,
-                            content: vec![ContentBlock::text(block["content"].as_str().unwrap_or_default())],
+                            content: vec![ContentBlock::text(
+                                block["content"].as_str().unwrap_or_default(),
+                            )],
                             is_error: block["is_error"].as_bool().unwrap_or(false),
                             ..ToolResultMessage::default()
                         }));
@@ -133,7 +145,9 @@ fn to_messages(messages: &[Value], model: &Model) -> Vec<Message> {
                 let mut content = Vec::new();
                 for block in message["content"].as_array().into_iter().flatten() {
                     match block["type"].as_str() {
-                        Some("text") => content.push(ContentBlock::text(block["text"].as_str().unwrap_or_default())),
+                        Some("text") => content.push(ContentBlock::text(
+                            block["text"].as_str().unwrap_or_default(),
+                        )),
                         Some("tool_use") => {
                             let call = ToolCall {
                                 id: block["id"].as_str().unwrap_or_default().to_owned(),

@@ -8,7 +8,7 @@ use hypo_core::{
     store::{self, Connection},
 };
 use serde_json::{Value, json};
-use std::{fs, path::Path, process::Command};
+use std::{fs, io::IsTerminal, path::Path, process::Command};
 
 const MAX_OUTPUT_BYTES: usize = 30_000;
 
@@ -135,6 +135,10 @@ fn approve(yes: bool, action: &str) -> Result<()> {
     if yes {
         return Ok(());
     }
+    ensure!(
+        std::io::stdin().is_terminal(),
+        "{action} needs approval but stdin is not a terminal; pass --yes"
+    );
     eprint!("allow {action}? [y/N] ");
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;

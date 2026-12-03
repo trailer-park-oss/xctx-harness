@@ -42,11 +42,19 @@ harness --model cursor/claude-sonnet-5 ...  # pick a model
 
 `--model` takes `provider/id`, a plain id, or part of a name. The default is `anthropic/claude-sonnet-5-5`. You can also set `HARNESS_MODEL`.
 
-In an interactive session, type `/exit` or press Ctrl-D to quit. Ctrl-C while the model is working stops that turn and gives you the prompt back. Ctrl-C at the prompt exits.
+The interactive prompt has line editing and persistent history (arrow keys, Ctrl-R). Commands: `/help`, `/clear` (forget the conversation), `/model`, `/exit`. Ctrl-D quits. Ctrl-C while the model is working stops that turn and drops it from the conversation; at the prompt it clears the line.
 
-Exit codes: `0` success, `1` error, `130` interrupted.
+Piped input works as a one-shot prompt, alone or after a prompt argument:
 
-`harness --version` prints the version.
+```sh
+git diff | harness "review this"
+```
+
+Without a terminal on stdin there is nobody to approve write, edit and bash calls, so pass `--yes` for those.
+
+Exit codes: `0` success, `1` error, `130` interrupted. Colors are off when output is not a terminal or `NO_COLOR` is set.
+
+`harness --version` prints the version. `harness completions zsh` (or `bash`, `fish`, ...) prints a completion script.
 
 ## Default behavior
 

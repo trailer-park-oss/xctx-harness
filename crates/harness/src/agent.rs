@@ -1,6 +1,6 @@
 //! The agent loop: call the model, run the tools it asks for, repeat until it answers.
 
-use crate::{interrupt, llm::Llm, session::SessionLog, tools};
+use crate::{interrupt, llm::Llm, session::SessionLog, tools, ui};
 use anyhow::{Result, bail};
 use hypo_core::store::Connection;
 use serde_json::{Value, json};
@@ -33,11 +33,21 @@ impl Agent {
         }
     }
 
-    /// `Ok(false)` when Ctrl-C ended the turn early.
+    /// Forget the conversation; the session log keeps its transcript.
+    pub fn clear(&mut self) {
+        self.messages.clear();
+    }
+
+    /// `Ok(false)` when Ctrl-C ended the turn early. An interrupted or failed turn is
+    /// dropped from the history, so the next message starts from a consistent state.
     pub fn turn(&mut self, user: &str) -> Result<bool> {
+        let start = self.messages.len();
         let cancel = interrupt::begin();
         let completed = self.run_turn(user, &cancel);
         interrupt::end();
+        if !matches!(completed, Ok(true)) {
+            self.messages.truncate(start);
+        }
         completed
     }
 
@@ -52,18 +62,14 @@ impl Agent {
             }
             let mut streamed_text = String::new();
             let mut stdout = io::stdout().lock();
-            let reply = self.llm.complete(
-                &self.system,
-                &self.messages,
-                &self.tools,
-                cancel,
-                |delta| {
-                    write!(stdout, "{delta}")?;
-                    stdout.flush()?;
-                    streamed_text.push_str(delta);
-                    Ok(())
-                },
-            );
+            let reply =
+                self.llm
+                    .complete(&self.system, &self.messages, &self.tools, cancel, |delta| {
+                        write!(stdout, "{delta}")?;
+                        stdout.flush()?;
+                        streamed_text.push_str(delta);
+                        Ok(())
+                    });
             if !streamed_text.is_empty() {
                 writeln!(stdout)?;
             }
@@ -93,7 +99,10 @@ impl Agent {
             let mut results = Vec::with_capacity(calls.len());
             for call in &calls {
                 let name = call["name"].as_str().unwrap_or("");
-                eprintln!("→ {name} {}", brief(&call["input"]));
+                eprintln!(
+                    "{}",
+                    ui::dim(&format!("→ {name} {}", brief(&call["input"])))
+                );
                 let outcome = tools::run(&self.conn, self.yes, name, &call["input"]);
                 results.push(json!({
                     "type": "tool_result",
