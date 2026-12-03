@@ -1,0 +1,84 @@
+# xctx-harness
+
+A small coding agent for your terminal. It reads and edits files, runs commands, and remembers what you worked on in earlier sessions.
+
+Models and logins come from [pi-ai](https://github.com/yannelli/pi-rust), so any provider in its catalog works without new code here.
+
+## Status
+
+Early. The Anthropic path is tested against a mock server. The Cursor login starts correctly, but I haven't completed a browser login or run a live Cursor session yet.
+
+## Build
+
+```sh
+cargo build --release -p harness
+```
+
+The binary is `target/release/harness`.
+
+## Sign in
+
+For Cursor:
+
+```sh
+harness login cursor
+```
+
+It prints a URL. Open it, approve the login, and the token is saved. Expired tokens refresh on their own.
+
+For Anthropic, set an API key:
+
+```sh
+export ANTHROPIC_API_KEY=...
+```
+
+## Run
+
+```sh
+harness "explain what src/main.rs does"     # one-shot
+harness                                     # interactive session
+harness --model cursor/claude-sonnet-5 ...  # pick a model
+```
+
+`--model` takes `provider/id`, a plain id, or part of a name. The default is `anthropic/claude-sonnet-5-5`. You can also set `HARNESS_MODEL`.
+
+In an interactive session, type `/exit` or press Ctrl-D to quit.
+
+## Tools
+
+The model can use:
+
+- `read_file`, `write_file`, `edit_file` for files in the working directory
+- `bash` for shell commands
+- `memory_search` for past sessions
+
+Writes, edits, and commands ask for confirmation first. Pass `--yes` to skip the prompts.
+
+One message can trigger at most 40 model calls. That keeps a runaway loop from running forever.
+
+## Memory
+
+At startup the harness indexes the last 7 days of sessions from Cursor, Claude, Codex, and Copilot, plus its own. It puts the latest sessions from the current folder into the prompt, and the model can search the rest with `memory_search`.
+
+Skip the indexing with `--no-sync`.
+
+Every session is also logged as JSONL under `harness-sessions/` in the data directory.
+
+## Where things live
+
+The data directory is `~/.local/share/hypomnema`, or `$HYPOMNEMA_DATA_DIR` if set.
+
+- `auth.json`: saved logins
+- `models.json`: optional, adds or overrides providers and models, using pi-ai's format
+- `harness-sessions/`: session logs
+
+## Development
+
+```sh
+cargo test --workspace
+```
+
+The crates are:
+
+- `crates/harness`: the agent, tools, and CLI
+- `crates/hypo-core`: session parsing, the search index, and redaction
