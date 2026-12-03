@@ -25,15 +25,27 @@ pub struct Llm {
 }
 
 impl Llm {
-    /// Fails now, not on the first prompt, when the model's provider has no credentials.
+    /// Credentials are looked up per request, so a session can start before signing in.
     pub fn new(model: Model, resolver: AuthResolver) -> Result<Self> {
-        let llm = Self {
+        Ok(Self {
             runtime: providers::runtime()?,
             resolver,
             model,
-        };
-        llm.runtime.block_on(llm.auth())?;
-        Ok(llm)
+        })
+    }
+
+    /// Err with a sign-in hint when the model's provider has no credentials.
+    pub fn check(&self) -> Result<()> {
+        self.runtime.block_on(self.auth()).map(drop)
+    }
+
+    /// `provider/id`.
+    pub fn name(&self) -> String {
+        format!("{}/{}", self.model.provider, self.model.id)
+    }
+
+    pub fn provider(&self) -> &str {
+        &self.model.provider
     }
 
     async fn auth(&self) -> Result<ResolvedAuth> {
@@ -42,7 +54,10 @@ impl Llm {
             .resolve_for_model(provider, id, &AuthOverrides::default())
             .await?
             .with_context(|| {
-                format!("no credentials for provider `{provider}`; run `harness login {provider}` or set its API key")
+                format!(
+                    "not signed in to `{provider}`: type /login or /key in the chat, \
+                     or run `harness login {provider}`"
+                )
             })
     }
 

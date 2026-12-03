@@ -1,4 +1,5 @@
 mod agent;
+mod connect;
 mod interrupt;
 mod llm;
 mod providers;
@@ -30,8 +31,10 @@ use std::{
 use term::Submit;
 
 const REPL_HELP: &str = "/help   show this help
+/login  sign in with a provider account (for example Cursor)
+/key    add an API key (for example Anthropic)
+/model  show the model, or `/model <name>` to switch
 /clear  forget the conversation
-/model  show the model in use
 /exit   quit (also Ctrl-D)
 
 While the agent works:
@@ -43,7 +46,9 @@ At the prompt: arrows for history, Tab completes a command, Ctrl-J adds a line,
 Ctrl-A/E start/end, Ctrl-U/W delete to start/word, Ctrl-C clears (twice quits).";
 
 /// Commands Tab can complete.
-const COMMANDS: &[&str] = &["/help", "/clear", "/model", "/exit", "/quit"];
+const COMMANDS: &[&str] = &[
+    "/help", "/login", "/key", "/model", "/clear", "/exit", "/quit",
+];
 
 const BASE_PROMPT: &str = "You are a coding agent running in the user's terminal. \
 Use the tools to inspect and change files in the working directory. Be concise. \
@@ -109,7 +114,11 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Some(Command::Login { provider }) => return providers::login(&provider),
+        Some(Command::Login { provider }) => {
+            providers::login(&provider, tokio_util::sync::CancellationToken::new())?;
+            eprintln!("{}", ui::success(&format!("Signed in to {provider}")));
+            return Ok(());
+        }
         Some(Command::Completions { shell }) => {
             clap_complete::generate(
                 shell,
@@ -171,7 +180,7 @@ fn run() -> Result<()> {
     eprintln!(
         "  {}  {} {}",
         ui::accent(&ui::bold("◆ harness")),
-        ui::bold(&cli.model),
+        ui::bold(&agent.llm.name()),
         ui::dim(&format!(
             "· {} · session {}",
             ui::tilde(&cwd.to_string_lossy()),
@@ -182,7 +191,14 @@ fn run() -> Result<()> {
         "  {}",
         ui::dim(&format!("{memory} · /help for commands and keys"))
     );
-    repl(&mut agent, &cli.model)
+    if agent.llm.check().is_err() {
+        eprintln!(
+            "  {} {}",
+            ui::yellow(&format!("Not signed in to {}.", agent.llm.provider())),
+            ui::dim("Type /login to sign in with an account, or /key to add an API key.")
+        );
+    }
+    repl(&mut agent, &registry)
 }
 
 /// The slash command in `line`, if it is one. `/tmp/x is broken` is a prompt, not a command.
@@ -191,7 +207,7 @@ fn slash_command(line: &str) -> Option<&str> {
     (word.starts_with('/') && !word[1..].contains('/')).then_some(word)
 }
 
-fn repl(agent: &mut Agent, model: &str) -> Result<()> {
+fn repl(agent: &mut Agent, registry: &pi_ai::ModelRegistry) -> Result<()> {
     let history_path = store::data_dir().join("history");
     let prompts = term::start(load_history(&history_path), COMMANDS)?;
     loop {
@@ -206,15 +222,27 @@ fn repl(agent: &mut Agent, model: &str) -> Result<()> {
                 Ok(Submit::Exit) | Err(_) => break,
             },
         };
-        term::note(&format!("\n{} {}\n", ui::accent("❯"), ui::bold(&line)));
+        term::note(&format!(
+            "\n{} {}\n",
+            ui::accent("❯"),
+            ui::bold(&mask_key(&line))
+        ));
         let say = |text: &str| term::note(&format!("{text}\n"));
+        let arg = line.split_once(' ').map_or("", |(_, rest)| rest.trim());
+        let report = |result: Result<()>| {
+            if let Err(error) = result {
+                say(&ui::failure(&format!("{error:#}")));
+            }
+        };
         match slash_command(&line) {
             Some("/exit" | "/quit") => break,
             Some("/clear") => {
                 agent.clear();
                 say(&ui::dim("conversation cleared"));
             }
-            Some("/model") => say(model),
+            Some("/login") => report(connect::login(agent, registry, arg)),
+            Some("/key") => report(connect::key(agent, registry, arg)),
+            Some("/model") => report(connect::model(agent, registry, arg)),
             Some("/help") => {
                 for help in REPL_HELP.lines() {
                     say(&format!("  {}", ui::dim(help)));
@@ -232,6 +260,14 @@ fn repl(agent: &mut Agent, model: &str) -> Result<()> {
     let history = term::stop();
     save_history(&history_path, &history);
     Ok(())
+}
+
+/// `/key <provider> <key>` with the key hidden, for the echo line.
+pub fn mask_key(line: &str) -> String {
+    match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["/key", provider, _, ..] => format!("/key {provider} ••••••••"),
+        _ => line.to_owned(),
+    }
 }
 
 /// One prompt per line, newlines inside a prompt stored as `\\n`. Also reads rustyline's
@@ -278,7 +314,18 @@ fn system_prompt(conn: &Connection, cwd: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::slash_command;
+    use super::{mask_key, slash_command};
+
+    #[test]
+    fn inline_keys_are_masked() {
+        assert_eq!(
+            mask_key("/key anthropic sk-secret"),
+            "/key anthropic ••••••••"
+        );
+        assert_eq!(mask_key("/key anthropic"), "/key anthropic");
+        assert_eq!(mask_key("/key"), "/key");
+        assert_eq!(mask_key("fix the /key handler"), "fix the /key handler");
+    }
 
     #[test]
     fn slash_commands_are_not_paths() {

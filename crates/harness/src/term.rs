@@ -50,11 +50,14 @@ struct State {
     rows_above_cursor: usize,
     quit_armed: bool,
     commands: &'static [&'static str],
+    /// A question waiting for an answer (`ask`), and whether the answer is secret.
+    ask: Option<(String, bool)>,
 }
 
 struct Term {
     state: Mutex<State>,
     exiting: AtomicBool,
+    answer: Mutex<Option<mpsc::Sender<Option<String>>>>,
 }
 
 static TERM: OnceLock<Term> = OnceLock::new();
@@ -78,6 +81,7 @@ pub fn start(
     let term = TERM.get_or_init(|| Term {
         state: Mutex::new(State::default()),
         exiting: AtomicBool::new(false),
+        answer: Mutex::new(None),
     });
     {
         let mut state = lock(term);
@@ -194,6 +198,56 @@ pub fn next_queued() -> Option<String> {
     next
 }
 
+/// Ask a question in the prompt and wait for the answer; `None` when cancelled (Esc).
+/// A `secret` answer is masked while typed and kept out of history. Without the live
+/// prompt (`harness login`), it reads a line from stdin.
+pub fn ask(question: &str, secret: bool) -> Option<String> {
+    let Some(term) = active() else {
+        eprint!("{question} ");
+        let mut line = String::new();
+        return match io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line.trim().to_owned()),
+        };
+    };
+    let (tx, rx) = mpsc::channel();
+    *term.answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+    {
+        let mut state = lock(term);
+        state.ask = Some((question.to_owned(), secret));
+        clear_input(&mut state);
+    }
+    redraw(term, "");
+    let answer = rx.recv().ok().flatten();
+    if let Some(answer) = &answer {
+        let shown = if secret {
+            "••••••••"
+        } else {
+            answer.as_str()
+        };
+        note(&format!("  {} {}\n", ui::dim(question), shown));
+    }
+    answer
+}
+
+/// Withdraw a pending question, for example when a login completes another way.
+pub fn cancel_ask() {
+    if let Some(term) = active() {
+        let mut state = lock(term);
+        answer_with(term, &mut state, None);
+        drop(state);
+        redraw(term, "");
+    }
+}
+
+fn answer_with(term: &Term, state: &mut State, answer: Option<String>) {
+    state.ask = None;
+    clear_input(state);
+    if let Some(tx) = term.answer.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        let _ = tx.send(answer);
+    }
+}
+
 fn redraw(term: &Term, text: &str) {
     let mut state = lock(term);
     if !ACTIVE.load(Ordering::SeqCst) {
@@ -272,12 +326,24 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
             ),
         );
     }
+    if let Some((question, _)) = &state.ask {
+        let question = ui::fit(question, line_cols.saturating_sub(4));
+        line(
+            buf,
+            format!("  {} {}", ui::accent("?"), ui::bold(&question)),
+        );
+    }
     line(buf, ui::dim(&"─".repeat(line_cols)));
 
+    let secret = state.ask.as_ref().is_some_and(|(_, secret)| *secret);
     let shown: String = state
         .input
         .iter()
-        .map(|&c| if c == '\n' { '↵' } else { c })
+        .map(|&c| match c {
+            _ if secret => '•',
+            '\n' => '↵',
+            c => c,
+        })
         .collect();
     buf.push_str(&ui::accent(PROMPT));
     buf.push_str(&shown);
@@ -300,7 +366,9 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
 }
 
 fn hint(state: &State) -> &'static str {
-    if state.busy.is_some() {
+    if state.ask.is_some() {
+        "  ⏎ answer · esc cancel"
+    } else if state.busy.is_some() {
         "  ⏎ steer this turn · tab queue for after · esc interrupt"
     } else if state.quit_armed {
         "  press ctrl-c again to quit"
@@ -394,6 +462,25 @@ fn handle_key(term: &Term, key: KeyEvent) -> Option<Submit> {
     if !(ctrl && key.code == KeyCode::Char('c')) {
         state.quit_armed = false;
     }
+    if state.ask.is_some() {
+        match key.code {
+            KeyCode::Enter if !alt && !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                let text: String = state.input.iter().collect();
+                answer_with(term, &mut state, Some(text.trim().to_owned()));
+                return None;
+            }
+            KeyCode::Esc => {
+                answer_with(term, &mut state, None);
+                return None;
+            }
+            KeyCode::Char('c' | 'd') if ctrl => {
+                answer_with(term, &mut state, None);
+                return None;
+            }
+            KeyCode::Tab | KeyCode::Up | KeyCode::Down => return None,
+            _ => {}
+        }
+    }
     match key.code {
         KeyCode::Char('c') if ctrl => {
             if busy {
@@ -436,7 +523,8 @@ fn handle_key(term: &Term, key: KeyEvent) -> Option<Submit> {
                 return None;
             }
             clear_input(&mut state);
-            if state.history.last() != Some(&text) {
+            // An inline `/key <provider> <key>` must not be saved to the history file.
+            if state.history.last() != Some(&text) && crate::mask_key(&text) == text {
                 state.history.push(text.clone());
             }
             if !busy {

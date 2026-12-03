@@ -16,7 +16,7 @@ const PREVIEW_LINES: usize = 8;
 
 pub struct Agent {
     pub log: SessionLog,
-    llm: Llm,
+    pub llm: Llm,
     system: String,
     tools: Vec<Value>,
     messages: Vec<Value>,

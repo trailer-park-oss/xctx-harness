@@ -18,19 +18,22 @@ The binary is `target/release/harness`.
 
 ## Sign in
 
-For Cursor:
+The harness starts without credentials; sign in from the chat.
 
-```sh
-harness login cursor
+```text
+❯ /login
+   1. anthropic          Anthropic (Claude Pro/Max)
+  …
+  10. cursor             Cursor (subscription)
+  ? Sign in with which provider? (number or name)
 ```
 
-It prints a URL. Open it, approve the login, and the token is saved. Expired tokens refresh on their own.
+- `/login` lists providers with an account login (Cursor, Anthropic, GitHub Copilot, ChatGPT, …). Pick one by number or name. The browser opens on the sign-in page, the prompt shows `Waiting for … sign-in`, and Esc cancels. `/login cursor` skips the list.
+- `/key` lists providers that take an API key. Pick one, then paste the key: it is masked as `••••••••` and never saved to the prompt history. `/key anthropic sk-…` does it in one line, with the key hidden in the echo.
+- Providers you are already connected to show `✓ connected`.
+- If the current model can't run, signing in switches to that provider's default model (for example `cursor/claude-opus-5`). `/model` shows whether the model is ready, and `/model <name>` switches.
 
-For Anthropic, set an API key:
-
-```sh
-export ANTHROPIC_API_KEY=...
-```
+Credentials are saved in `auth.json` in the data directory. Expired Cursor tokens refresh on their own. Environment variables still work (`export ANTHROPIC_API_KEY=...`), and `harness login cursor` signs in without opening a session.
 
 ## Run
 
@@ -81,7 +84,7 @@ Output scrolls above the prompt; the prompt stays at the bottom and keeps taking
 | `Ctrl-C` | Clear the line; twice on an empty line quits |
 | `Ctrl-D` | Quit |
 
-Commands: `/help`, `/clear` (forget the conversation), `/model`, `/exit`.
+Commands: `/help`, `/login`, `/key`, `/model`, `/clear` (forget the conversation), `/exit`.
 
 Each tool call is one line (`● Bash  cargo test`). Edits show the changed lines in red and green, commands show their exit code and last lines of output, and replies render headings, bold, code and bullets as they stream.
 
@@ -163,22 +166,22 @@ The crates are:
 
 ## Testing it by hand
 
-Build, sign in, and work in a scratch folder, since tools run without asking:
+Build and work in a scratch folder, since tools run without asking:
 
 ```sh
 cargo build -p harness -p hypo-core
-harness login cursor                       # once
 mkdir -p /tmp/try && cd /tmp/try
-~/path/to/xctx-harness/target/debug/harness --model cursor/
+~/path/to/xctx-harness/target/debug/harness
 ```
 
 Then check each behavior:
 
-1. **Prompt at the bottom.** Ask `run the bash command "sleep 8; echo first" then answer in one line`. While it works, type text: it stays in the prompt under the status line.
-2. **Steer.** Type `also run echo steered` and press Enter. A `↳ steer` line appears, and after the first command finishes the agent runs the second one.
-3. **Queue.** During a turn, type `then say bye` and press Tab. A `⇥ queued` line appears and runs as its own prompt after the turn.
-4. **Interrupt.** Ask it to run `sleep 120`, then press Esc. You see `■ Interrupted`, and `pgrep -fl "sleep 120"` finds nothing.
-5. **No approvals and diffs.** Ask it to change a word in a file with `edit_file`. It edits right away and shows `- old` / `+ new`.
-6. **One-shot and pipes.** `echo "hello world" | harness --model cursor/ "count the words"` prints the answer and exits `0`. Ctrl-C during a one-shot exits `130`.
-7. **History and keys.** Up arrow brings back earlier prompts, `/he` plus Tab completes `/help`, Ctrl-C twice on an empty line quits.
-8. **hypo.** `hypo sync`, then `hypo`, `hypo search steered`, and `hypo resume` (pick a number, or `q` to cancel).
+1. **Sign in from the chat.** With no credentials the banner says `Not signed in`. Type `/login`, pick `cursor` (or its number), approve in the browser that opens, and the next prompt runs. Or type `/key`, pick a provider, paste a key: it shows as `••••••••`. Esc cancels either.
+2. **Prompt at the bottom.** Ask `run the bash command "sleep 8; echo first" then answer in one line`. While it works, type text: it stays in the prompt under the status line.
+3. **Steer.** Type `also run echo steered` and press Enter. A `↳ steer` line appears, and after the first command finishes the agent runs the second one.
+4. **Queue.** During a turn, type `then say bye` and press Tab. A `⇥ queued` line appears and runs as its own prompt after the turn.
+5. **Interrupt.** Ask it to run `sleep 120`, then press Esc. You see `■ Interrupted`, and `pgrep -fl "sleep 120"` finds nothing.
+6. **No approvals and diffs.** Ask it to change a word in a file with `edit_file`. It edits right away and shows `- old` / `+ new`.
+7. **One-shot and pipes.** `echo "hello world" | harness --model cursor/ "count the words"` prints the answer and exits `0`. Ctrl-C during a one-shot exits `130`.
+8. **History and keys.** Up arrow brings back earlier prompts, `/he` plus Tab completes `/help`, Ctrl-C twice on an empty line quits.
+9. **hypo.** `hypo sync`, then `hypo`, `hypo search steered`, and `hypo resume` (pick a number, or `q` to cancel).
