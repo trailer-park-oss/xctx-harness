@@ -118,26 +118,6 @@ pub fn fit(text: &str, max: usize) -> String {
     out
 }
 
-/// `fit`, but starting shortly before the first query word so the match stays visible.
-pub fn around_match(text: &str, query: &str, max: usize) -> String {
-    let lowered = text.to_lowercase();
-    let first = query
-        .split_whitespace()
-        .filter_map(|term| lowered.find(&term.to_lowercase()))
-        .min();
-    let chars: Vec<char> = text.chars().collect();
-    let Some(byte) = first.filter(|_| lowered.len() == text.len()) else {
-        return fit(text, max);
-    };
-    let at = text[..byte].chars().count();
-    let lead = max / 4;
-    if at + 10 < max || at < lead {
-        return fit(text, max);
-    }
-    let rest: String = chars[at - lead..].iter().collect();
-    format!("…{}", fit(rest.trim_start(), max.saturating_sub(1)))
-}
-
 /// `fit`, then pad with spaces to exactly `cols` columns.
 pub fn pad(text: &str, cols: usize) -> String {
     let text = fit(text, cols);
@@ -205,20 +185,12 @@ pub fn short_id(session: &str) -> String {
     session.chars().take(8).collect()
 }
 
-pub struct ListOptions<'a> {
-    /// Highlighted in titles and snippets; empty for a plain listing.
-    pub query: &'a str,
-    /// Prefix rows with `1`, `2`, … for picking.
-    pub numbered: bool,
-    /// Left margin.
-    pub indent: usize,
-}
-
-/// Sessions grouped under day headings, one line each, plus the matching snippet for searches.
-pub fn session_list(hits: &[SessionHit], options: &ListOptions) -> String {
-    let margin = " ".repeat(options.indent);
-    let total = width().saturating_sub(options.indent + 1);
-    let number_cols = if options.numbered { 4 } else { 0 };
+/// Sessions grouped under day headings, one line each, plus the matching snippet for
+/// searches. `query` words are highlighted; `numbered` prefixes rows with `1.`, `2.`, … for picking.
+pub fn session_list(hits: &[SessionHit], query: &str, numbered: bool) -> String {
+    let margin = "  ";
+    let total = width().saturating_sub(margin.len() + 1);
+    let number_cols = if numbered { 4 } else { 0 };
     let project_cols = hits
         .iter()
         .map(|h| display_width(&h.project))
@@ -240,7 +212,7 @@ pub fn session_list(hits: &[SessionHit], options: &ListOptions) -> String {
             current_day = &hit.day;
             out.push_str(&format!("{margin}{}\n", bold(&day_label(&hit.day))));
         }
-        let number = if options.numbered {
+        let number = if numbered {
             dim(&format!("{:>2}. ", index + 1))
         } else {
             String::new()
@@ -261,7 +233,7 @@ pub fn session_list(hits: &[SessionHit], options: &ListOptions) -> String {
             paint(code, "●"),
             paint(code, &pad(&hit.source, source_cols)),
             cyan(&pad(&hit.project, project_cols)),
-            highlight(&pad(&title, title_cols), options.query, ""),
+            highlight(&pad(&title, title_cols), query, ""),
             dim(&turns),
             dim(&short_id(&hit.session)),
         ));
@@ -272,16 +244,15 @@ pub fn session_list(hits: &[SessionHit], options: &ListOptions) -> String {
                 "{margin}{}{} {}\n",
                 " ".repeat(lead),
                 dim("╰"),
-                dim(&highlight(
-                    &around_match(&hit.snippet, options.query, snippet_cols),
-                    options.query,
-                    "2"
-                )),
+                dim(&highlight(&fit(&hit.snippet, snippet_cols), query, "2")),
             ));
         }
     }
     out
 }
+
+/// Spinner frames, shared with the harness status line.
+pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Animated `⠋ message` on stderr until stopped or dropped. Silent when stderr isn't a terminal.
 pub struct Spinner {
@@ -296,12 +267,11 @@ impl Spinner {
             let running = running.clone();
             let message = message.to_owned();
             std::thread::spawn(move || {
-                const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
                 let mut tick = 0;
                 // Short sleeps between frames so `stop` returns quickly.
                 while running.load(Ordering::Relaxed) {
                     if tick % 8 == 0 {
-                        let frame = FRAMES[(tick / 8) % FRAMES.len()];
+                        let frame = SPINNER[(tick / 8) % SPINNER.len()];
                         let mut err = std::io::stderr().lock();
                         let _ = write!(err, "\r\x1b[2K{} {}", accent(frame), dim(&message));
                         let _ = err.flush();
@@ -342,9 +312,6 @@ mod tests {
         assert_eq!(fit("hello world", 6), "hello…");
         assert_eq!(display_width(&fit("日本語テキスト", 7)), 7);
         assert_eq!(display_width(&pad("ab", 5)), 5);
-        let long = format!("{} needle tail", "x ".repeat(100));
-        assert!(around_match(&long, "needle", 40).contains("needle"));
-        assert_eq!(around_match("short needle", "needle", 40), "short needle");
     }
 
     #[test]

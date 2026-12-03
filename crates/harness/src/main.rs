@@ -4,6 +4,7 @@ mod interrupt;
 mod llm;
 mod providers;
 mod render;
+mod repl;
 mod session;
 mod term;
 mod tools;
@@ -25,30 +26,8 @@ use session::SessionLog;
 use std::{
     fmt::Write,
     io::{IsTerminal, Read},
-    os::unix::fs::PermissionsExt,
     path::Path,
 };
-use term::Submit;
-
-const REPL_HELP: &str = "/help   show this help
-/login  sign in with a provider account (for example Cursor)
-/key    add an API key (for example Anthropic)
-/model  pick a model, or `/model <name>` to switch
-/clear  forget the conversation
-/exit   quit (also Ctrl-D)
-
-While the agent works:
-Enter   steer: the message joins the current turn at its next step
-Tab     queue: the message runs as a new prompt after the turn
-Esc     interrupt the model or the running command (also Ctrl-C)
-
-At the prompt: arrows for history, Tab completes a command, Ctrl-J adds a line,
-Ctrl-A/E start/end, Ctrl-U/W delete to start/word, Ctrl-C clears (twice quits).";
-
-/// Commands Tab can complete.
-const COMMANDS: &[&str] = &[
-    "/help", "/login", "/key", "/model", "/clear", "/exit", "/quit",
-];
 
 const BASE_PROMPT: &str = "You are a coding agent running in the user's terminal. \
 Use the tools to inspect and change files in the working directory. Be concise. \
@@ -198,98 +177,7 @@ fn run() -> Result<()> {
             ui::dim("Type /login to sign in with an account, or /key to add an API key.")
         );
     }
-    repl(&mut agent, &registry)
-}
-
-/// The slash command in `line`, if it is one. `/tmp/x is broken` is a prompt, not a command.
-fn slash_command(line: &str) -> Option<&str> {
-    let word = line.split_whitespace().next()?;
-    (word.starts_with('/') && !word[1..].contains('/')).then_some(word)
-}
-
-fn repl(agent: &mut Agent, registry: &pi_ai::ModelRegistry) -> Result<()> {
-    let history_path = store::data_dir().join("history");
-    let prompts = term::start(load_history(&history_path), COMMANDS)?;
-    loop {
-        if term::exiting() {
-            break;
-        }
-        // Prompts queued with Tab, or steering an interrupt left unused, run first.
-        let line = match term::next_queued() {
-            Some(line) => line,
-            None => match prompts.recv() {
-                Ok(Submit::Prompt(line)) => line,
-                Ok(Submit::Exit) | Err(_) => break,
-            },
-        };
-        term::note(&format!(
-            "\n{} {}\n",
-            ui::accent("❯"),
-            ui::bold(&mask_key(&line))
-        ));
-        let say = |text: &str| term::note(&format!("{text}\n"));
-        let arg = line.split_once(' ').map_or("", |(_, rest)| rest.trim());
-        let report = |result: Result<()>| {
-            if let Err(error) = result {
-                say(&ui::failure(&format!("{error:#}")));
-            }
-        };
-        match slash_command(&line) {
-            Some("/exit" | "/quit") => break,
-            Some("/clear") => {
-                agent.clear();
-                say(&ui::dim("conversation cleared"));
-            }
-            Some("/login") => report(connect::login(agent, registry, arg)),
-            Some("/key") => report(connect::key(agent, registry, arg)),
-            Some("/model") => report(connect::model(agent, registry, arg)),
-            Some("/help") => {
-                for help in REPL_HELP.lines() {
-                    say(&format!("  {}", ui::dim(help)));
-                }
-            }
-            Some(other) => say(&ui::failure(&format!("unknown command {other}; try /help"))),
-            None => {
-                if let Err(error) = agent.turn(&line) {
-                    say(&ui::failure(&format!("{error:#}")));
-                }
-                term::requeue_steer();
-            }
-        }
-    }
-    let history = term::stop();
-    save_history(&history_path, &history);
-    Ok(())
-}
-
-/// `/key <provider> <key>` with the key hidden, for the echo line.
-pub fn mask_key(line: &str) -> String {
-    match line.split_whitespace().collect::<Vec<_>>().as_slice() {
-        ["/key", provider, _, ..] => format!("/key {provider} ••••••••"),
-        _ => line.to_owned(),
-    }
-}
-
-/// One prompt per line, newlines inside a prompt stored as `\\n`. Also reads rustyline's
-/// older format, whose first line is `#V2`.
-fn load_history(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| !line.is_empty() && *line != "#V2")
-        .map(|line| line.replace("\\n", "\n"))
-        .collect()
-}
-
-fn save_history(path: &Path, history: &[String]) {
-    // ponytail: unbounded history file; trim to the last N prompts if it ever matters.
-    let text: String = history
-        .iter()
-        .map(|prompt| format!("{}\n", prompt.replace('\n', "\\n")))
-        .collect();
-    if std::fs::write(path, text).is_ok() {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    repl::run(&mut agent, &registry)
 }
 
 /// Base prompt plus the latest sessions recorded in this folder, so the model starts with context.
@@ -310,28 +198,4 @@ fn system_prompt(conn: &Connection, cwd: &Path) -> Result<String> {
         }
     }
     Ok(prompt)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{mask_key, slash_command};
-
-    #[test]
-    fn inline_keys_are_masked() {
-        assert_eq!(
-            mask_key("/key anthropic sk-secret"),
-            "/key anthropic ••••••••"
-        );
-        assert_eq!(mask_key("/key anthropic"), "/key anthropic");
-        assert_eq!(mask_key("/key"), "/key");
-        assert_eq!(mask_key("fix the /key handler"), "fix the /key handler");
-    }
-
-    #[test]
-    fn slash_commands_are_not_paths() {
-        assert_eq!(slash_command("/clear"), Some("/clear"));
-        assert_eq!(slash_command("/help me"), Some("/help"));
-        assert_eq!(slash_command("/tmp/x is broken"), None);
-        assert_eq!(slash_command("fix /clear"), None);
-    }
 }

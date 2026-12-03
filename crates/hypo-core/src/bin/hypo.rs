@@ -5,7 +5,7 @@ use hypo_core::{
     parse, resume,
     search::{self, SessionHit},
     store::{self, Connection},
-    ui::{self, ListOptions},
+    ui,
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -95,10 +95,7 @@ fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            println!();
-            print!("{}", list(&hits, &query, false));
-            footer(&hits);
-            Ok(())
+            show(&hits, &query, None)
         }
         Some(Cmd::Recent {
             folder,
@@ -106,11 +103,7 @@ fn run() -> Result<()> {
             limit,
             json,
         }) => {
-            let folder = match (folder, here) {
-                (Some(folder), _) => Some(folder),
-                (None, true) => Some(".".to_owned()),
-                (None, false) => None,
-            };
+            let folder = folder.or(here.then(|| ".".to_owned()));
             let records = match &folder {
                 Some(folder) => store::load_folder(&conn, &canonical(folder)?)?,
                 None => store::load_all(&conn)?,
@@ -122,10 +115,7 @@ fn run() -> Result<()> {
             if hits.is_empty() {
                 return empty_index_hint();
             }
-            println!();
-            print!("{}", list(&hits, "", false));
-            footer(&hits);
-            Ok(())
+            show(&hits, "", None)
         }
         Some(Cmd::Resume { session }) => resume(&conn, &session.join(" ")),
     }
@@ -146,16 +136,7 @@ fn default_listing(conn: &Connection) -> Result<()> {
     if hits.is_empty() {
         return empty_index_hint();
     }
-    println!();
-    println!(
-        "  {} {}",
-        ui::accent("◆ hypo"),
-        ui::dim(&format!("· recent sessions {scope}"))
-    );
-    println!();
-    print!("{}", list(&hits, "", false));
-    footer(&hits);
-    Ok(())
+    show(&hits, "", Some(&format!("recent sessions {scope}")))
 }
 
 fn sync(conn: &mut Connection, days: u64) -> Result<()> {
@@ -258,7 +239,7 @@ fn pick<'a>(hits: &'a [SessionHit], query: &str) -> Result<&'a SessionHit> {
         return Ok(&hits[0]);
     }
     eprintln!();
-    eprint!("{}", list(hits, query, true));
+    eprint!("{}", ui::session_list(hits, query, true));
     eprintln!();
     loop {
         eprint!(
@@ -288,18 +269,17 @@ fn pick<'a>(hits: &'a [SessionHit], query: &str) -> Result<&'a SessionHit> {
     }
 }
 
-fn list(hits: &[SessionHit], query: &str, numbered: bool) -> String {
-    ui::session_list(
-        hits,
-        &ListOptions {
-            query,
-            numbered,
-            indent: 2,
-        },
-    )
-}
-
-fn footer(hits: &[SessionHit]) {
+/// The session list under an optional `◆ hypo` heading, with a footer on how to resume.
+fn show(hits: &[SessionHit], query: &str, heading: Option<&str>) -> Result<()> {
+    println!();
+    if let Some(heading) = heading {
+        println!(
+            "  {} {}\n",
+            ui::accent("◆ hypo"),
+            ui::dim(&format!("· {heading}"))
+        );
+    }
+    print!("{}", ui::session_list(hits, query, false));
     let noun = if hits.len() == 1 {
         "session"
     } else {
@@ -313,6 +293,7 @@ fn footer(hits: &[SessionHit]) {
             hits.len()
         ))
     );
+    Ok(())
 }
 
 fn empty_index_hint() -> Result<()> {

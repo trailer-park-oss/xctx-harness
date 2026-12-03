@@ -121,7 +121,11 @@ impl Agent {
                 let input = &call["input"];
                 term::note(&format!("\n{}", describe(name, input)));
                 term::set_busy(Some(&format!("Running {}…", label(name).to_lowercase())));
-                let outcome = tools::run(&self.conn, name, input, cancel);
+                let ctx = tools::Ctx {
+                    conn: &self.conn,
+                    cancel,
+                };
+                let outcome = tools::run(&ctx, name, input);
                 if cancel.is_cancelled() {
                     return Ok(false);
                 }
@@ -159,24 +163,15 @@ impl Agent {
 }
 
 fn label(name: &str) -> &str {
-    match name {
-        "read_file" => "Read",
-        "write_file" => "Write",
-        "edit_file" => "Edit",
-        "bash" => "Bash",
-        "memory_search" => "Memory",
-        other => other,
-    }
+    tools::find(name).map_or(name, |tool| tool.label)
 }
 
 /// `● Bash   cargo test`; edits also show the changed lines.
 fn describe(name: &str, input: &Value) -> String {
     let arg = |key: &str| input[key].as_str().unwrap_or("");
-    let detail = match name {
-        "read_file" | "write_file" | "edit_file" => arg("path").to_owned(),
-        "bash" => arg("command").to_owned(),
-        "memory_search" => format!("“{}”", arg("query")),
-        _ => input.to_string(),
+    let detail = match tools::find(name) {
+        Some(tool) => arg(tool.shown).to_owned(),
+        None => input.to_string(),
     };
     let width = ui::width().saturating_sub(12);
     let mut out = format!(
@@ -193,27 +188,17 @@ fn describe(name: &str, input: &Value) -> String {
 
 fn diff_preview(old: &str, new: &str) -> String {
     let width = ui::width().saturating_sub(10);
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
-    // Skip the lines both sides share at the ends; show what actually differs.
-    let prefix = old_lines
-        .iter()
-        .zip(&new_lines)
-        .take_while(|(a, b)| a == b)
-        .count();
-    let suffix = old_lines[prefix..]
-        .iter()
-        .rev()
-        .zip(new_lines[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let removed = old_lines[prefix..old_lines.len() - suffix]
-        .iter()
-        .map(|line| ui::red(&format!("- {}", ui::fit(line, width))));
-    let added = new_lines[prefix..new_lines.len() - suffix]
-        .iter()
-        .map(|line| ui::green(&format!("+ {}", ui::fit(line, width))));
-    let lines: Vec<String> = removed.chain(added).collect();
+    let lines: Vec<String> = changed_lines(old, new)
+        .into_iter()
+        .map(|(sign, line)| {
+            let text = format!("{sign} {}", ui::fit(line, width));
+            if sign == '-' {
+                ui::red(&text)
+            } else {
+                ui::green(&text)
+            }
+        })
+        .collect();
     let mut out: String = lines
         .iter()
         .take(PREVIEW_LINES)
@@ -225,6 +210,36 @@ fn diff_preview(old: &str, new: &str) -> String {
             "    {}\n",
             ui::dim(&format!("… {hidden} more lines"))
         ));
+    }
+    out
+}
+
+/// Removed (`-`) and added (`+`) lines, from a longest-common-subsequence line diff.
+/// ponytail: O(old × new) table; fine for edit snippets, not for whole large files.
+fn changed_lines<'a>(old: &'a str, new: &'a str) -> Vec<(char, &'a str)> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    // common[i][j]: LCS length of a[i..] and b[j..].
+    let mut common = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            common[i][j] = if a[i] == b[j] {
+                common[i + 1][j + 1] + 1
+            } else {
+                common[i + 1][j].max(common[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            (i, j) = (i + 1, j + 1);
+        } else if j == b.len() || (i < a.len() && common[i + 1][j] >= common[i][j + 1]) {
+            out.push(('-', a[i]));
+            i += 1;
+        } else {
+            out.push(('+', b[j]));
+            j += 1;
+        }
     }
     out
 }
@@ -269,7 +284,22 @@ fn count(lines: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::diff_preview;
+    use super::{changed_lines, diff_preview};
+
+    #[test]
+    fn unchanged_lines_in_the_middle_are_skipped() {
+        let old = "    return a - b\n\n\ndef average(numbers):\n    return sum(numbers)";
+        let new = "    return a + b\n\n\ndef average(numbers):\n    if not numbers:\n        raise ValueError\n    return sum(numbers)";
+        assert_eq!(
+            changed_lines(old, new),
+            vec![
+                ('-', "    return a - b"),
+                ('+', "    return a + b"),
+                ('+', "    if not numbers:"),
+                ('+', "        raise ValueError"),
+            ]
+        );
+    }
 
     #[test]
     fn diff_preview_shows_only_changed_lines() {

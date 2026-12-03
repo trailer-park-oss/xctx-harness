@@ -4,6 +4,12 @@ A small coding agent for your terminal. It reads and edits files, runs commands,
 
 Models and logins come from [pi-ai](https://github.com/yannelli/pi-rust), so any provider in its catalog works without new code here.
 
+<p align="center">
+  <img src="assets/harness-steer.svg" alt="The harness at work: a prompt, the model's reply, a steer message and a queued message above the status line, and the prompt pinned at the bottom" width="100%">
+</p>
+
+The prompt stays at the bottom while the agent works. Here a steer message (Enter) and a queued one (Tab) wait above the status line.
+
 ## Status
 
 Early. The Anthropic path is tested against a mock server. Live sessions run through a Cursor login, including steering, queueing and interrupts.
@@ -20,14 +26,10 @@ The binary is `target/release/harness`.
 
 The harness starts without credentials; sign in from the chat. `/login`, `/key` and `/model` open a picker: ↑↓ to move, type to filter, Enter to choose, Esc to cancel.
 
-```text
-❯ /login
-  ? Sign in with  1/11
-  ❯ cursor              Cursor (subscription) · ✓ connected
-    anthropic           Anthropic (Claude Pro/Max)
-    github-copilot      GitHub Copilot
-    …
-```
+<p align="center">
+  <img src="assets/harness-login.svg" alt="The /login picker listing providers, with Cursor marked connected" width="49%">
+  <img src="assets/harness-model.svg" alt="The /model picker listing the connected provider's models, with the current one selected" width="49%">
+</p>
 
 - `/login` picks a provider with an account login (Cursor, Anthropic, GitHub Copilot, ChatGPT, …). The browser opens on the sign-in page and the prompt shows `Waiting for … sign-in`; Esc cancels. `/login cursor` skips the picker, and `/login cur` opens it filtered.
 - `/key` picks a provider that takes an API key, then asks for the key: it is masked as `••••••••` and never saved to the prompt history. `/key anthropic sk-…` does it in one line, with the key hidden in the echo.
@@ -48,24 +50,9 @@ harness --model cursor/claude-sonnet-5 ...  # pick a model
 
 ## The interactive session
 
-```text
-  ◆ harness  cursor/ · ~/code/app · session c820e386
-  12 new records indexed · /help for commands and keys
-
-❯ run the tests and fix what fails
-
-  I'll run the test suite first.
-
-  ● Bash   cargo test
-    ⎿ exit 101 · 34 lines
-      test result: FAILED. 8 passed; 1 failed
-
-  ↳ also update the changelog  steer
-  ⠼ Running bash… 12s · esc to interrupt
-─────────────────────────────────────────────────────────
-❯ |
-  ⏎ steer this turn · tab queue for after · esc interrupt
-```
+<p align="center">
+  <img src="assets/harness-session.svg" alt="A finished session: tool calls with an edit diff and passing tests, the steer message applied, then the queued prompt answered" width="100%">
+</p>
 
 Output scrolls above the prompt; the prompt stays at the bottom and keeps taking input while the agent works.
 
@@ -151,9 +138,16 @@ hypo resume redis       # pick among sessions matching "redis"
 hypo resume 7f80dd81    # resume by id prefix
 ```
 
+<p align="center">
+  <img src="assets/hypo-search.svg" alt="hypo search listing matching sessions grouped by day, with the query highlighted" width="100%">
+</p>
+
 Results are grouped by day, with one color per source. `resume` starts `agent`, `claude`, `codex` or `copilot` in the session's folder. Short forms: `s`, `ls`, `r`, `-n` for the limit. `search` and `ls` take `--json`.
 
 ## Development
+
+The screenshots in `assets/` are real sessions recorded in a pseudo-terminal and saved as SVG, with the home folder shown as `~`.
+
 
 ```sh
 cargo test --workspace
@@ -162,7 +156,11 @@ cargo clippy --all-targets
 
 The crates are:
 
-- `crates/harness`: the agent, tools, and CLI (`term.rs` is the pinned prompt, `render.rs` the markdown styling)
+- `crates/harness`: the agent and CLI
+  - `agent.rs` the model/tool loop and steering, `tools.rs` the tool table (one entry per tool)
+  - `repl.rs` the session loop and the slash-command table (help and completion come from it)
+  - `term.rs` the pinned prompt, questions and pickers; `render.rs` streamed markdown
+  - `connect.rs` `/login`, `/key`, `/model`; `providers.rs` and `llm.rs` wrap pi-ai
 - `crates/hypo-core`: session parsing, the search index, redaction, the `hypo` CLI, and shared terminal styling (`ui.rs`)
 
 ## Testing it by hand

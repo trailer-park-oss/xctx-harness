@@ -30,7 +30,6 @@ pub enum Submit {
     Exit,
 }
 
-const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const PROMPT: &str = "❯ ";
 
 #[derive(Default)]
@@ -49,13 +48,16 @@ struct State {
     /// Rows from the top of the live area to the cursor, for erasing it.
     rows_above_cursor: usize,
     quit_armed: bool,
-    commands: &'static [&'static str],
-    /// A question waiting for an answer (`ask`), and whether the answer is secret.
-    ask: Option<(String, bool)>,
-    /// An open picker (`select`); the input line filters it.
-    picker: Option<Picker>,
-    /// Echo of a picker choice, printed on the next redraw.
-    pending_note: Option<String>,
+    commands: Vec<&'static str>,
+    /// A question (`ask`) or picker (`select`) waiting for an answer.
+    modal: Option<Modal>,
+}
+
+enum Modal {
+    /// The input line is the answer; a `secret` one is masked.
+    Ask { question: String, secret: bool },
+    /// The input line filters the choices.
+    Pick(Picker),
 }
 
 /// One row of a picker: `id` is returned, `label` and `note` are shown.
@@ -112,7 +114,7 @@ fn lock(term: &Term) -> MutexGuard<'_, State> {
 /// Enter raw mode, draw the prompt and start reading keys. Submitted prompts arrive on the receiver.
 pub fn start(
     history: Vec<String>,
-    commands: &'static [&'static str],
+    commands: Vec<&'static str>,
 ) -> io::Result<mpsc::Receiver<Submit>> {
     let term = TERM.get_or_init(|| Term {
         state: Mutex::new(State::default()),
@@ -246,24 +248,18 @@ pub fn ask(question: &str, secret: bool) -> Option<String> {
             Ok(_) => Some(line.trim().to_owned()),
         };
     };
-    let (tx, rx) = mpsc::channel();
-    *term.answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
-    {
-        let mut state = lock(term);
-        state.ask = Some((question.to_owned(), secret));
-        clear_input(&mut state);
-    }
-    redraw(term, "");
-    let answer = rx.recv().ok().flatten();
-    if let Some(answer) = &answer {
-        let shown = if secret {
-            "••••••••"
-        } else {
-            answer.as_str()
-        };
-        note(&format!("  {} {}\n", ui::dim(question), shown));
-    }
-    answer
+    let modal = Modal::Ask {
+        question: question.to_owned(),
+        secret,
+    };
+    let answer = wait(term, modal, "")?;
+    let shown = if secret {
+        "••••••••"
+    } else {
+        answer.as_str()
+    };
+    note(&format!("  {} {shown}\n", ui::dim(question)));
+    Some(answer)
 }
 
 /// Let the user choose from `choices` with the arrow keys, typing to filter (starting from
@@ -274,23 +270,39 @@ pub fn select(title: &str, choices: Vec<Choice>, initial: usize, filter: &str) -
         for (n, choice) in choices.iter().enumerate() {
             eprintln!("  {:>2}. {}  {}", n + 1, choice.label, choice.note);
         }
-        let answer = ask(&format!("{title} [1-{}]", choices.len()), false)?;
-        let n: usize = answer.trim().parse().ok()?;
+        let n: usize = ask(&format!("{title} [1-{}]", choices.len()), false)?
+            .parse()
+            .ok()?;
         return choices.get(n.checked_sub(1)?).map(|c| c.id.clone());
     };
+    let labels: Vec<(String, String)> = choices
+        .iter()
+        .map(|c| (c.id.clone(), c.label.clone()))
+        .collect();
+    let index = if filter.is_empty() { initial } else { 0 };
+    let picker = Picker {
+        title: title.to_owned(),
+        choices,
+        index,
+    };
+    let id = wait(term, Modal::Pick(picker), filter)?;
+    let label = labels
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map_or(&id, |(_, l)| l);
+    note(&format!("  {} {label}\n", ui::dim(title)));
+    Some(id)
+}
+
+/// Open `modal` with `input` prefilled and block until it is answered or cancelled.
+fn wait(term: &Term, modal: Modal, input: &str) -> Option<String> {
     let (tx, rx) = mpsc::channel();
     *term.answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
     {
         let mut state = lock(term);
-        clear_input(&mut state);
-        state.input = filter.chars().collect();
+        state.input = input.chars().collect();
         state.cursor = state.input.len();
-        let index = if filter.is_empty() { initial } else { 0 };
-        state.picker = Some(Picker {
-            title: title.to_owned(),
-            choices,
-            index,
-        });
+        state.modal = Some(modal);
     }
     redraw(term, "");
     rx.recv().ok().flatten()
@@ -307,15 +319,7 @@ pub fn cancel_ask() {
 }
 
 fn answer_with(term: &Term, state: &mut State, answer: Option<String>) {
-    state.ask = None;
-    if let Some(picker) = state.picker.take()
-        && let Some(id) = &answer
-        && let Some(choice) = picker.choices.iter().find(|c| &c.id == id)
-    {
-        let shown = format!("  {} {}\n", ui::dim(&picker.title), choice.label);
-        // Printed after the lock is released, by the caller's redraw.
-        state.pending_note = Some(shown);
-    }
+    state.modal = None;
     clear_input(state);
     if let Some(tx) = term.answer.lock().unwrap_or_else(|p| p.into_inner()).take() {
         let _ = tx.send(answer);
@@ -330,8 +334,6 @@ fn redraw(term: &Term, text: &str) {
     let cols = terminal::size().map_or(80, |(c, _)| c as usize).max(20);
     let mut buf = String::from("\x1b[?2026h\x1b[?25l"); // synchronized update, hide cursor
     erase(&mut buf, &state);
-    let note = state.pending_note.take().unwrap_or_default();
-    let text = &format!("{note}{text}");
     if !text.is_empty() {
         let mut all = std::mem::take(&mut state.pending);
         all.push_str(&text.replace('\r', "").replace('\t', "    "));
@@ -397,12 +399,12 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
             buf,
             format!(
                 "  {} {label} {}",
-                ui::accent(FRAMES[state.frame % FRAMES.len()]),
+                ui::accent(ui::SPINNER[state.frame % ui::SPINNER.len()]),
                 ui::dim(&detail)
             ),
         );
     }
-    if let Some(picker) = &mut state.picker {
+    if let Some(Modal::Pick(picker)) = &mut state.modal {
         let typed: String = state.input.iter().collect();
         let shown = picker.filtered(&typed);
         picker.index = picker.index.min(shown.len().saturating_sub(1));
@@ -451,7 +453,7 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
             line(buf, ui::dim(&format!("    … {below} more")));
         }
     }
-    if let Some((question, _)) = &state.ask {
+    if let Some(Modal::Ask { question, .. }) = &state.modal {
         let question = ui::fit(question, line_cols.saturating_sub(4));
         line(
             buf,
@@ -460,7 +462,7 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
     }
     line(buf, ui::dim(&"─".repeat(line_cols)));
 
-    let secret = state.ask.as_ref().is_some_and(|(_, secret)| *secret);
+    let secret = matches!(state.modal, Some(Modal::Ask { secret: true, .. }));
     let shown: String = state
         .input
         .iter()
@@ -491,11 +493,12 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
 }
 
 fn hint(state: &State) -> &'static str {
-    if state.picker.is_some() {
-        "  ↑↓ move · ⏎ select · type to filter · esc cancel"
-    } else if state.ask.is_some() {
-        "  ⏎ answer · esc cancel"
-    } else if state.busy.is_some() {
+    match state.modal {
+        Some(Modal::Pick(_)) => return "  ↑↓ move · ⏎ select · type to filter · esc cancel",
+        Some(Modal::Ask { .. }) => return "  ⏎ answer · esc cancel",
+        None => {}
+    }
+    if state.busy.is_some() {
         "  ⏎ steer this turn · tab queue for after · esc interrupt"
     } else if state.quit_armed {
         "  press ctrl-c again to quit"
@@ -576,11 +579,13 @@ fn insert(state: &mut State, c: char) {
 }
 
 fn handle_key(term: &Term, key: KeyEvent) -> Option<Submit> {
-    let mut state = lock(term);
+    let mut guard = lock(term);
+    let state = &mut *guard;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let busy = state.busy.is_some();
-    let interrupt = crate::interrupt::cancel;
+    let cancel_key =
+        key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'd')));
     let exit = || {
         term.exiting.store(true, Ordering::SeqCst);
         crate::interrupt::cancel();
@@ -589,54 +594,47 @@ fn handle_key(term: &Term, key: KeyEvent) -> Option<Submit> {
     if !(ctrl && key.code == KeyCode::Char('c')) {
         state.quit_armed = false;
     }
-    if state.picker.is_some() {
-        let typed: String = state.input.iter().collect();
-        let picker = state.picker.as_mut().expect("checked above");
-        let shown = picker.filtered(&typed);
+    if state.modal.is_some() && cancel_key {
+        answer_with(term, state, None);
+        return None;
+    }
+    if let Some(Modal::Pick(picker)) = &mut state.modal {
+        let shown = picker.filtered(&state.input.iter().collect::<String>());
+        let step = match key.code {
+            KeyCode::Up => -1,
+            KeyCode::Down => 1,
+            KeyCode::PageUp => -(PICKER_ROWS as isize),
+            KeyCode::PageDown => PICKER_ROWS as isize,
+            _ => 0,
+        };
+        let last = shown.len().saturating_sub(1) as isize;
+        picker.index = (picker.index as isize + step).clamp(0, last) as usize;
         match key.code {
-            KeyCode::Up => picker.index = picker.index.saturating_sub(1),
-            KeyCode::Down => picker.index = (picker.index + 1).min(shown.len().saturating_sub(1)),
-            KeyCode::PageUp => picker.index = picker.index.saturating_sub(PICKER_ROWS),
-            KeyCode::PageDown => {
-                picker.index = (picker.index + PICKER_ROWS).min(shown.len().saturating_sub(1));
-            }
             KeyCode::Enter => {
-                if let Some(&i) = shown.get(picker.index) {
-                    let id = picker.choices[i].id.clone();
-                    answer_with(term, &mut state, Some(id));
+                if let Some(id) = shown
+                    .get(picker.index)
+                    .map(|&i| picker.choices[i].id.clone())
+                {
+                    answer_with(term, state, Some(id));
                 }
             }
-            KeyCode::Esc => answer_with(term, &mut state, None),
-            KeyCode::Char('c' | 'd') if ctrl => answer_with(term, &mut state, None),
             KeyCode::Backspace => {
-                if state.cursor > 0 {
-                    state.cursor -= 1;
-                    let at = state.cursor;
-                    state.input.remove(at);
-                }
-                state.picker.as_mut().expect("checked above").index = 0;
+                picker.index = 0;
+                backspace(state);
             }
             KeyCode::Char(c) if !ctrl => {
-                insert(&mut state, c);
-                state.picker.as_mut().expect("checked above").index = 0;
+                picker.index = 0;
+                insert(state, c);
             }
             _ => {}
         }
         return None;
     }
-    if state.ask.is_some() {
+    if state.modal.is_some() {
         match key.code {
             KeyCode::Enter if !alt && !key.modifiers.contains(KeyModifiers::SHIFT) => {
                 let text: String = state.input.iter().collect();
-                answer_with(term, &mut state, Some(text.trim().to_owned()));
-                return None;
-            }
-            KeyCode::Esc => {
-                answer_with(term, &mut state, None);
-                return None;
-            }
-            KeyCode::Char('c' | 'd') if ctrl => {
-                answer_with(term, &mut state, None);
+                answer_with(term, state, Some(text.trim().to_owned()));
                 return None;
             }
             KeyCode::Tab | KeyCode::Up | KeyCode::Down => return None,
@@ -646,9 +644,9 @@ fn handle_key(term: &Term, key: KeyEvent) -> Option<Submit> {
     match key.code {
         KeyCode::Char('c') if ctrl => {
             if busy {
-                interrupt();
+                crate::interrupt::cancel();
             } else if !state.input.is_empty() {
-                clear_input(&mut state);
+                clear_input(state);
             } else if state.quit_armed {
                 return exit();
             } else {
@@ -659,10 +657,7 @@ fn handle_key(term: &Term, key: KeyEvent) -> Option<Submit> {
             if state.input.is_empty() {
                 return exit();
             }
-            if state.cursor < state.input.len() {
-                let at = state.cursor;
-                state.input.remove(at);
-            }
+            delete(state);
         }
         KeyCode::Char('a') if ctrl => state.cursor = 0,
         KeyCode::Home => state.cursor = 0,
@@ -673,20 +668,18 @@ fn handle_key(term: &Term, key: KeyEvent) -> Option<Submit> {
             state.input.drain(..at);
             state.cursor = 0;
         }
-        KeyCode::Char('w') if ctrl => delete_word(&mut state),
-        KeyCode::Char('j') if ctrl => insert(&mut state, '\n'),
-        KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
-            insert(&mut state, '\n')
-        }
+        KeyCode::Char('w') if ctrl => delete_word(state),
+        KeyCode::Char('j') if ctrl => insert(state, '\n'),
+        KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => insert(state, '\n'),
         KeyCode::Enter => {
             let text: String = state.input.iter().collect();
             let text = text.trim().to_owned();
             if text.is_empty() {
                 return None;
             }
-            clear_input(&mut state);
+            clear_input(state);
             // An inline `/key <provider> <key>` must not be saved to the history file.
-            if state.history.last() != Some(&text) && crate::mask_key(&text) == text {
+            if state.history.last() != Some(&text) && crate::repl::mask_key(&text) == text {
                 state.history.push(text.clone());
             }
             if !busy {
@@ -702,32 +695,21 @@ fn handle_key(term: &Term, key: KeyEvent) -> Option<Submit> {
         KeyCode::Tab => {
             let text: String = state.input.iter().collect();
             if busy && !text.trim().is_empty() {
-                clear_input(&mut state);
+                clear_input(state);
                 state.queue.push_back(text.trim().to_owned());
             } else if text.starts_with('/') && !text.contains(' ') {
-                complete(&mut state, &text);
+                complete(state, &text);
             }
         }
         KeyCode::Esc => {
             if busy {
-                interrupt();
+                crate::interrupt::cancel();
             } else {
-                clear_input(&mut state);
+                clear_input(state);
             }
         }
-        KeyCode::Backspace => {
-            if state.cursor > 0 {
-                state.cursor -= 1;
-                let at = state.cursor;
-                state.input.remove(at);
-            }
-        }
-        KeyCode::Delete => {
-            if state.cursor < state.input.len() {
-                let at = state.cursor;
-                state.input.remove(at);
-            }
-        }
+        KeyCode::Backspace => backspace(state),
+        KeyCode::Delete => delete(state),
         KeyCode::Left => state.cursor = state.cursor.saturating_sub(1),
         KeyCode::Right => state.cursor = (state.cursor + 1).min(state.input.len()),
         KeyCode::Up => {
@@ -757,10 +739,25 @@ fn handle_key(term: &Term, key: KeyEvent) -> Option<Submit> {
                 state.cursor = state.input.len();
             }
         }
-        KeyCode::Char(c) if !ctrl => insert(&mut state, c),
+        KeyCode::Char(c) if !ctrl => insert(state, c),
         _ => {}
     }
     None
+}
+
+fn backspace(state: &mut State) {
+    if state.cursor > 0 {
+        state.cursor -= 1;
+        let at = state.cursor;
+        state.input.remove(at);
+    }
+}
+
+fn delete(state: &mut State) {
+    if state.cursor < state.input.len() {
+        let at = state.cursor;
+        state.input.remove(at);
+    }
 }
 
 fn clear_input(state: &mut State) {
@@ -816,12 +813,12 @@ mod tests {
     #[test]
     fn completion_uses_the_shared_prefix() {
         let mut state = State {
-            commands: &["/sessions", "/s", "/clear"],
+            commands: vec!["/exit", "/explain", "/clear"],
             ..State::default()
         };
         complete(&mut state, "/c");
         assert_eq!(state.input.iter().collect::<String>(), "/clear ");
-        complete(&mut state, "/se");
-        assert_eq!(state.input.iter().collect::<String>(), "/sessions ");
+        complete(&mut state, "/e");
+        assert_eq!(state.input.iter().collect::<String>(), "/ex");
     }
 }

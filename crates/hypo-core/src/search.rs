@@ -132,7 +132,7 @@ fn excerpt(text: &str, terms: &[&str], limit: usize) -> String {
     else {
         return compact(&text, limit);
     };
-    let start = at.saturating_sub(limit / 3).min(chars.len() - limit);
+    let start = at.saturating_sub(limit / 6).min(chars.len() - limit);
     let end = start + limit;
     format!(
         "{}{}{}",

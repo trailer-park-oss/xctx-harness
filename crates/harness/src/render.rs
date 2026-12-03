@@ -1,6 +1,7 @@
 //! Light markdown styling for streamed model text: headings, `**bold**`, `inline code`,
-//! fenced code blocks and `-` bullets. Works on arbitrary chunk boundaries by holding back
-//! the few characters that could still start a marker. Without color the text passes through.
+//! fenced code blocks and `-` bullets, word-wrapped to the terminal with the indent kept.
+//! Works on arbitrary chunk boundaries by holding back the few characters that could still
+//! start a marker, and a trailing partial word. Without color the text passes through.
 
 use hypo_core::ui;
 
@@ -12,6 +13,10 @@ const RESET: &str = "\x1b[0m";
 pub struct Markdown {
     buf: String,
     color: bool,
+    /// Wrap before this column.
+    width: usize,
+    /// Visible columns used on the current line.
+    col: usize,
     line_start: bool,
     started: bool,
     bold: bool,
@@ -24,6 +29,8 @@ impl Markdown {
         Self {
             buf: String::new(),
             color: ui::color(),
+            width: ui::width() - 1,
+            col: 0,
             line_start: true,
             started: false,
             bold: false,
@@ -69,6 +76,7 @@ impl Markdown {
                 }
                 if !self.started {
                     out.push_str(INDENT);
+                    self.col = INDENT.len();
                     self.started = true;
                 }
                 if self.buf.starts_with("```") {
@@ -86,6 +94,7 @@ impl Markdown {
                     if line.ends_with('\n') {
                         out.push('\n');
                         out.push_str(INDENT);
+                        self.col = INDENT.len();
                     }
                     continue;
                 }
@@ -105,6 +114,7 @@ impl Markdown {
                     self.buf.drain(..2);
                     out.push_str(&ui::accent("•"));
                     out.push(' ');
+                    self.col += 2;
                 }
                 continue;
             }
@@ -120,6 +130,7 @@ impl Markdown {
                     self.code = false;
                     out.push('\n');
                     out.push_str(INDENT);
+                    self.col = INDENT.len();
                     self.line_start = true;
                 }
                 '*' if !self.fence && !self.code => {
@@ -131,7 +142,7 @@ impl Markdown {
                         break; // maybe the first half of `**`
                     } else {
                         self.buf.drain(..1);
-                        out.push('*');
+                        self.push_text(&mut out, "*");
                     }
                 }
                 '`' if !self.fence => {
@@ -147,12 +158,46 @@ impl Markdown {
                         .buf
                         .find(|c: char| c == '\n' || (!self.fence && (c == '*' || c == '`')))
                         .unwrap_or(self.buf.len());
-                    let end = if end == 0 { c.len_utf8() } else { end };
-                    out.extend(self.buf.drain(..end));
+                    let end = if end == 0 {
+                        c.len_utf8()
+                    } else if end == self.buf.len() && !flush && !self.fence {
+                        // The last word may continue in the next chunk; wait for its end.
+                        match self.buf.rfind(' ') {
+                            Some(space) => space + 1,
+                            None => break,
+                        }
+                    } else {
+                        end
+                    };
+                    let text: String = self.buf.drain(..end).collect();
+                    self.push_text(&mut out, &text);
                 }
             }
         }
         out
+    }
+
+    /// Append plain text, moving a word that would cross `width` to a new indented line.
+    /// Code blocks are never wrapped.
+    fn push_text(&mut self, out: &mut String, text: &str) {
+        for piece in text.split_inclusive(' ') {
+            let word = ui::display_width(piece.trim_end());
+            if !self.fence && self.col > INDENT.len() && self.col + word > self.width {
+                // Close styles for the line break, then reopen them on the new line.
+                out.push_str(RESET);
+                out.push('\n');
+                out.push_str(INDENT);
+                if self.bold {
+                    out.push_str("\x1b[1m");
+                }
+                if self.code {
+                    out.push_str(CODE);
+                }
+                self.col = INDENT.len();
+            }
+            out.push_str(piece);
+            self.col += ui::display_width(piece);
+        }
     }
 }
 
@@ -183,6 +228,23 @@ mod tests {
     fn fences_are_not_styled_inside() {
         let out = render(&["```rust\nlet x = a * b;\n```\n"]);
         assert!(out.contains("a * b"));
+    }
+
+    #[test]
+    fn long_lines_wrap_at_words_with_the_indent() {
+        let mut md = Markdown {
+            color: true,
+            width: 20,
+            ..Markdown::new()
+        };
+        let mut out: String = ["one two three ", "four fi", "ve six seven"]
+            .iter()
+            .map(|chunk| md.feed(chunk))
+            .collect();
+        out.push_str(&md.finish());
+        let plain: String = out.replace(RESET, "");
+        let lines: Vec<&str> = plain.lines().map(str::trim_end).collect();
+        assert_eq!(lines, ["  one two three four", "  five six seven"]);
     }
 
     #[test]
