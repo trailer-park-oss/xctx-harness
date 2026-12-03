@@ -44,6 +44,10 @@ harness --model cursor/claude-sonnet-5 ...  # pick a model
 
 In an interactive session, type `/exit` or press Ctrl-D to quit.
 
+## Default behavior
+
+The system prompt asks the model to make the smallest change that works: check first whether the code is needed, then reuse what exists, then the standard library, then a dependency you already have. It follows the rules from [ponytail](https://github.com/DietrichGebert/ponytail).
+
 ## Tools
 
 The model can use:
