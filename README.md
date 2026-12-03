@@ -42,7 +42,11 @@ harness --model cursor/claude-sonnet-5 ...  # pick a model
 
 `--model` takes `provider/id`, a plain id, or part of a name. The default is `anthropic/claude-sonnet-5-5`. You can also set `HARNESS_MODEL`.
 
-In an interactive session, type `/exit` or press Ctrl-D to quit.
+In an interactive session, type `/exit` or press Ctrl-D to quit. Ctrl-C while the model is working stops that turn and gives you the prompt back. Ctrl-C at the prompt exits.
+
+Exit codes: `0` success, `1` error, `130` interrupted.
+
+`harness --version` prints the version.
 
 ## Default behavior
 

@@ -9,6 +9,7 @@ anyhow = "1.0.105"
 async-trait = "0.1"
 chrono = "0.4.45"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+ctrlc = "3"
 futures = "0.3"
 hypo-core = { version = "0.1.0", path = "../hypo-core" }
 pi-ai = { git = "https://github.com/yannelli/pi-rust", rev = "af99c6c763adb18338549c9560b13829938d856a" }

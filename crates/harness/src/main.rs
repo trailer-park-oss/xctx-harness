@@ -1,4 +1,5 @@
 mod agent;
+mod interrupt;
 mod llm;
 mod providers;
 mod session;
@@ -47,6 +48,7 @@ const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-5-5";
 #[derive(Parser)]
 #[command(
     name = "harness",
+    version,
     about = "Minimal coding harness with hypomnema memory",
     args_conflicts_with_subcommands = true
 )]
@@ -72,8 +74,16 @@ enum Command {
     Login { provider: String },
 }
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("error: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
+    interrupt::install()?;
     if let Some(Command::Login { provider }) = cli.command {
         return providers::login(&provider);
     }
@@ -92,7 +102,10 @@ fn main() -> Result<()> {
     let mut agent = Agent::new(llm, system, conn, cli.yes, SessionLog::new(&cwd));
 
     if !cli.prompt.is_empty() {
-        return agent.turn(&cli.prompt.join(" "));
+        if !agent.turn(&cli.prompt.join(" "))? {
+            std::process::exit(130);
+        }
+        return Ok(());
     }
     eprintln!("session {} (/exit or Ctrl-D to quit)", agent.log.id);
     let stdin = std::io::stdin();

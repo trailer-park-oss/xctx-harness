@@ -1,10 +1,11 @@
 //! The agent loop: call the model, run the tools it asks for, repeat until it answers.
 
-use crate::{llm::Llm, session::SessionLog, tools};
+use crate::{interrupt, llm::Llm, session::SessionLog, tools};
 use anyhow::{Result, bail};
 use hypo_core::store::Connection;
 use serde_json::{Value, json};
 use std::io::{self, Write};
+use tokio_util::sync::CancellationToken;
 
 /// Upper bound on model calls per user message; stops runaway tool loops.
 const MAX_STEPS: usize = 40;
@@ -32,26 +33,49 @@ impl Agent {
         }
     }
 
-    pub fn turn(&mut self, user: &str) -> Result<()> {
+    /// `Ok(false)` when Ctrl-C ended the turn early.
+    pub fn turn(&mut self, user: &str) -> Result<bool> {
+        let cancel = interrupt::begin();
+        let completed = self.run_turn(user, &cancel);
+        interrupt::end();
+        completed
+    }
+
+    fn run_turn(&mut self, user: &str, cancel: &CancellationToken) -> Result<bool> {
         self.log.append("user", user);
         self.messages
             .push(json!({ "role": "user", "content": user }));
         for _ in 0..MAX_STEPS {
+            if cancel.is_cancelled() {
+                eprintln!("interrupted");
+                return Ok(false);
+            }
             let mut streamed_text = String::new();
             let mut stdout = io::stdout().lock();
-            let reply = self
-                .llm
-                .complete(&self.system, &self.messages, &self.tools, |delta| {
+            let reply = self.llm.complete(
+                &self.system,
+                &self.messages,
+                &self.tools,
+                cancel,
+                |delta| {
                     write!(stdout, "{delta}")?;
                     stdout.flush()?;
                     streamed_text.push_str(delta);
                     Ok(())
-                });
+                },
+            );
             if !streamed_text.is_empty() {
                 writeln!(stdout)?;
             }
             drop(stdout);
-            let reply = reply?;
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(_) if cancel.is_cancelled() => {
+                    eprintln!("interrupted");
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
             self.log.append("assistant", &streamed_text);
 
             let calls: Vec<Value> = reply
@@ -63,7 +87,7 @@ impl Agent {
             self.messages
                 .push(json!({ "role": "assistant", "content": reply.content }));
             if calls.is_empty() {
-                return Ok(());
+                return Ok(true);
             }
 
             let mut results = Vec::with_capacity(calls.len());

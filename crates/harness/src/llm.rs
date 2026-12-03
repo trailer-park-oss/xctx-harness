@@ -11,6 +11,7 @@ use pi_ai::{
 };
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
 pub struct Reply {
@@ -46,6 +47,7 @@ impl Llm {
         system: &str,
         messages: &[Value],
         tools: &[Value],
+        cancel: &CancellationToken,
         mut on_text: impl FnMut(&str) -> Result<()>,
     ) -> Result<Reply> {
         let context = Context {
@@ -61,6 +63,7 @@ impl Llm {
             }
             let options = StreamOptions {
                 api_key: auth.auth.api_key,
+                cancel: cancel.clone(),
                 headers: auth.auth.headers,
                 env: auth.env.unwrap_or_default(),
                 ..StreamOptions::default()
