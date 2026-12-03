@@ -33,7 +33,7 @@ use term::Submit;
 const REPL_HELP: &str = "/help   show this help
 /login  sign in with a provider account (for example Cursor)
 /key    add an API key (for example Anthropic)
-/model  show the model, or `/model <name>` to switch
+/model  pick a model, or `/model <name>` to switch
 /clear  forget the conversation
 /exit   quit (also Ctrl-D)
 

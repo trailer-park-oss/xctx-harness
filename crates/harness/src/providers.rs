@@ -1,5 +1,6 @@
 //! Catalog, logins, and credentials come from pi-ai. Nothing here names a provider.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::term;
@@ -75,14 +76,19 @@ fn save(runtime: &Runtime, provider: &str, credential: Credential) -> Result<()>
     Ok(())
 }
 
-/// Whether `provider` has a saved credential or an API key in the environment.
-pub fn connected(provider: &str) -> bool {
-    let saved = runtime()
-        .ok()
-        .and_then(|runtime| runtime.block_on(credentials().read(provider)).ok())
-        .flatten()
-        .is_some();
-    saved || pi_ai::get_env_api_key(provider).is_some()
+/// The `providers` that have a saved credential or an API key in the environment.
+pub fn connected<'a>(providers: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
+    let (Ok(runtime), store) = (runtime(), credentials()) else {
+        return HashSet::new();
+    };
+    providers
+        .into_iter()
+        .filter(|id| {
+            pi_ai::get_env_api_key(id).is_some()
+                || matches!(runtime.block_on(store.read(id)), Ok(Some(_)))
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Providers with a browser or device login: `(id, display name)`.
@@ -111,21 +117,23 @@ struct Prompter;
 #[async_trait]
 impl AuthInteraction for Prompter {
     async fn prompt(&self, prompt: AuthPrompt, cancel: CancellationToken) -> AuthResult<String> {
-        let (question, secret, options) = match prompt {
+        // A callback (for example the browser redirect) can win the race; then withdraw the question.
+        let answer = tokio::task::spawn_blocking(move || match prompt {
             AuthPrompt::Select { message, options } => {
-                for (index, option) in options.iter().enumerate() {
-                    term::note(&format!(
-                        "    {} {}\n",
-                        ui::dim(&format!("{}.", index + 1)),
-                        option.label
-                    ));
-                }
-                (format!("{message} [1-{}]", options.len()), false, options)
+                let choices = options
+                    .into_iter()
+                    .map(|option| term::Choice {
+                        id: option.id,
+                        label: option.label,
+                        note: String::new(),
+                    })
+                    .collect();
+                term::select(&message, choices, 0, "")
             }
             AuthPrompt::Secret {
                 message,
                 placeholder,
-            } => (with_hint(message, placeholder), true, Vec::new()),
+            } => term::ask(&with_hint(message, placeholder), true),
             AuthPrompt::Text {
                 message,
                 placeholder,
@@ -133,28 +141,13 @@ impl AuthInteraction for Prompter {
             | AuthPrompt::ManualCode {
                 message,
                 placeholder,
-            } => (with_hint(message, placeholder), false, Vec::new()),
-        };
-        loop {
-            // A callback (for example the browser redirect) can win the race; then withdraw the question.
-            let asked = question.clone();
-            let answer = tokio::select! {
-                answer = tokio::task::spawn_blocking(move || term::ask(&asked, secret)) => answer.ok().flatten(),
-                () = cancel.cancelled() => {
-                    term::cancel_ask();
-                    return Err(AuthError::Cancelled);
-                }
-            };
-            let answer = answer.ok_or(AuthError::Cancelled)?;
-            if options.is_empty() {
-                return Ok(answer);
-            }
-            match answer.parse::<usize>() {
-                Ok(n) if (1..=options.len()).contains(&n) => return Ok(options[n - 1].id.clone()),
-                _ => term::note(&format!(
-                    "  {}\n",
-                    ui::dim(&format!("Type a number from 1 to {}.", options.len()))
-                )),
+            } => term::ask(&with_hint(message, placeholder), false),
+        });
+        tokio::select! {
+            answer = answer => answer.ok().flatten().ok_or(AuthError::Cancelled),
+            () = cancel.cancelled() => {
+                term::cancel_ask();
+                Err(AuthError::Cancelled)
             }
         }
     }

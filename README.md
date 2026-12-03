@@ -18,20 +18,21 @@ The binary is `target/release/harness`.
 
 ## Sign in
 
-The harness starts without credentials; sign in from the chat.
+The harness starts without credentials; sign in from the chat. `/login`, `/key` and `/model` open a picker: ↑↓ to move, type to filter, Enter to choose, Esc to cancel.
 
 ```text
 ❯ /login
-   1. anthropic          Anthropic (Claude Pro/Max)
-  …
-  10. cursor             Cursor (subscription)
-  ? Sign in with which provider? (number or name)
+  ? Sign in with  1/11
+  ❯ cursor              Cursor (subscription) · ✓ connected
+    anthropic           Anthropic (Claude Pro/Max)
+    github-copilot      GitHub Copilot
+    …
 ```
 
-- `/login` lists providers with an account login (Cursor, Anthropic, GitHub Copilot, ChatGPT, …). Pick one by number or name. The browser opens on the sign-in page, the prompt shows `Waiting for … sign-in`, and Esc cancels. `/login cursor` skips the list.
-- `/key` lists providers that take an API key. Pick one, then paste the key: it is masked as `••••••••` and never saved to the prompt history. `/key anthropic sk-…` does it in one line, with the key hidden in the echo.
-- Providers you are already connected to show `✓ connected`.
-- If the current model can't run, signing in switches to that provider's default model (for example `cursor/claude-opus-5`). `/model` shows whether the model is ready, and `/model <name>` switches.
+- `/login` picks a provider with an account login (Cursor, Anthropic, GitHub Copilot, ChatGPT, …). The browser opens on the sign-in page and the prompt shows `Waiting for … sign-in`; Esc cancels. `/login cursor` skips the picker, and `/login cur` opens it filtered.
+- `/key` picks a provider that takes an API key, then asks for the key: it is masked as `••••••••` and never saved to the prompt history. `/key anthropic sk-…` does it in one line, with the key hidden in the echo.
+- `/model` picks from the models of every connected provider, starting at the current one. `/model <name>` switches directly.
+- Connected providers are listed first and marked `✓ connected`. If the current model can't run after signing in, the harness switches to that provider's default model (for example `cursor/claude-opus-5`).
 
 Credentials are saved in `auth.json` in the data directory. Expired Cursor tokens refresh on their own. Environment variables still work (`export ANTHROPIC_API_KEY=...`), and `harness login cursor` signs in without opening a session.
 
@@ -176,7 +177,7 @@ mkdir -p /tmp/try && cd /tmp/try
 
 Then check each behavior:
 
-1. **Sign in from the chat.** With no credentials the banner says `Not signed in`. Type `/login`, pick `cursor` (or its number), approve in the browser that opens, and the next prompt runs. Or type `/key`, pick a provider, paste a key: it shows as `••••••••`. Esc cancels either.
+1. **Sign in from the chat.** With no credentials the banner says `Not signed in`. Type `/login`, type `cur` to filter, press Enter, approve in the browser that opens, and the next prompt runs. Or type `/key`, pick a provider with the arrows, paste a key: it shows as `••••••••`. `/model` lists the models you can switch to. Esc cancels any of them.
 2. **Prompt at the bottom.** Ask `run the bash command "sleep 8; echo first" then answer in one line`. While it works, type text: it stays in the prompt under the status line.
 3. **Steer.** Type `also run echo steered` and press Enter. A `↳ steer` line appears, and after the first command finishes the agent runs the second one.
 4. **Queue.** During a turn, type `then say bye` and press Tab. A `⇥ queued` line appears and runs as its own prompt after the turn.

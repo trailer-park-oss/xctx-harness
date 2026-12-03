@@ -52,7 +52,43 @@ struct State {
     commands: &'static [&'static str],
     /// A question waiting for an answer (`ask`), and whether the answer is secret.
     ask: Option<(String, bool)>,
+    /// An open picker (`select`); the input line filters it.
+    picker: Option<Picker>,
+    /// Echo of a picker choice, printed on the next redraw.
+    pending_note: Option<String>,
 }
+
+/// One row of a picker: `id` is returned, `label` and `note` are shown.
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+    pub note: String,
+}
+
+struct Picker {
+    title: String,
+    choices: Vec<Choice>,
+    /// Position in the filtered list.
+    index: usize,
+}
+
+impl Picker {
+    /// Indexes of the choices matching `filter` (case-insensitive, any field).
+    fn filtered(&self, filter: &str) -> Vec<usize> {
+        let filter = filter.to_lowercase();
+        (0..self.choices.len())
+            .filter(|&i| {
+                let c = &self.choices[i];
+                [&c.id, &c.label, &c.note]
+                    .iter()
+                    .any(|field| field.to_lowercase().contains(&filter))
+            })
+            .collect()
+    }
+}
+
+/// Picker rows shown at once; the list scrolls past that.
+const PICKER_ROWS: usize = 8;
 
 struct Term {
     state: Mutex<State>,
@@ -230,6 +266,36 @@ pub fn ask(question: &str, secret: bool) -> Option<String> {
     answer
 }
 
+/// Let the user choose from `choices` with the arrow keys, typing to filter (starting from
+/// `filter`). Returns the chosen `id`, or `None` when cancelled (Esc). `initial` is the row
+/// selected at first. Without the live prompt, prints a numbered list and reads a number.
+pub fn select(title: &str, choices: Vec<Choice>, initial: usize, filter: &str) -> Option<String> {
+    let Some(term) = active() else {
+        for (n, choice) in choices.iter().enumerate() {
+            eprintln!("  {:>2}. {}  {}", n + 1, choice.label, choice.note);
+        }
+        let answer = ask(&format!("{title} [1-{}]", choices.len()), false)?;
+        let n: usize = answer.trim().parse().ok()?;
+        return choices.get(n.checked_sub(1)?).map(|c| c.id.clone());
+    };
+    let (tx, rx) = mpsc::channel();
+    *term.answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+    {
+        let mut state = lock(term);
+        clear_input(&mut state);
+        state.input = filter.chars().collect();
+        state.cursor = state.input.len();
+        let index = if filter.is_empty() { initial } else { 0 };
+        state.picker = Some(Picker {
+            title: title.to_owned(),
+            choices,
+            index,
+        });
+    }
+    redraw(term, "");
+    rx.recv().ok().flatten()
+}
+
 /// Withdraw a pending question, for example when a login completes another way.
 pub fn cancel_ask() {
     if let Some(term) = active() {
@@ -242,6 +308,14 @@ pub fn cancel_ask() {
 
 fn answer_with(term: &Term, state: &mut State, answer: Option<String>) {
     state.ask = None;
+    if let Some(picker) = state.picker.take()
+        && let Some(id) = &answer
+        && let Some(choice) = picker.choices.iter().find(|c| &c.id == id)
+    {
+        let shown = format!("  {} {}\n", ui::dim(&picker.title), choice.label);
+        // Printed after the lock is released, by the caller's redraw.
+        state.pending_note = Some(shown);
+    }
     clear_input(state);
     if let Some(tx) = term.answer.lock().unwrap_or_else(|p| p.into_inner()).take() {
         let _ = tx.send(answer);
@@ -256,6 +330,8 @@ fn redraw(term: &Term, text: &str) {
     let cols = terminal::size().map_or(80, |(c, _)| c as usize).max(20);
     let mut buf = String::from("\x1b[?2026h\x1b[?25l"); // synchronized update, hide cursor
     erase(&mut buf, &state);
+    let note = state.pending_note.take().unwrap_or_default();
+    let text = &format!("{note}{text}");
     if !text.is_empty() {
         let mut all = std::mem::take(&mut state.pending);
         all.push_str(&text.replace('\r', "").replace('\t', "    "));
@@ -326,6 +402,55 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
             ),
         );
     }
+    if let Some(picker) = &mut state.picker {
+        let typed: String = state.input.iter().collect();
+        let shown = picker.filtered(&typed);
+        picker.index = picker.index.min(shown.len().saturating_sub(1));
+        let start = (picker.index + 1).saturating_sub(PICKER_ROWS);
+        let count = if shown.is_empty() {
+            "no match".to_owned()
+        } else {
+            format!("{}/{}", picker.index + 1, shown.len())
+        };
+        let title = ui::fit(&picker.title, line_cols.saturating_sub(count.len() + 6));
+        line(
+            buf,
+            format!(
+                "  {} {}  {}",
+                ui::accent("?"),
+                ui::bold(&title),
+                ui::dim(&count)
+            ),
+        );
+        let label_cols = shown
+            .iter()
+            .map(|&i| ui::display_width(&picker.choices[i].label))
+            .max()
+            .unwrap_or(0)
+            .min(line_cols / 2);
+        for (row, &i) in shown.iter().enumerate().skip(start).take(PICKER_ROWS) {
+            let choice = &picker.choices[i];
+            let label = ui::pad(&choice.label, label_cols);
+            let note = ui::fit(&choice.note, line_cols.saturating_sub(label_cols + 6));
+            line(
+                buf,
+                if row == picker.index {
+                    format!(
+                        "  {} {}  {}",
+                        ui::accent("❯"),
+                        ui::accent(&ui::bold(&label)),
+                        note
+                    )
+                } else {
+                    format!("    {label}  {}", ui::dim(&note))
+                },
+            );
+        }
+        let below = shown.len().saturating_sub(start + PICKER_ROWS);
+        if below > 0 {
+            line(buf, ui::dim(&format!("    … {below} more")));
+        }
+    }
     if let Some((question, _)) = &state.ask {
         let question = ui::fit(question, line_cols.saturating_sub(4));
         line(
@@ -366,7 +491,9 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
 }
 
 fn hint(state: &State) -> &'static str {
-    if state.ask.is_some() {
+    if state.picker.is_some() {
+        "  ↑↓ move · ⏎ select · type to filter · esc cancel"
+    } else if state.ask.is_some() {
         "  ⏎ answer · esc cancel"
     } else if state.busy.is_some() {
         "  ⏎ steer this turn · tab queue for after · esc interrupt"
@@ -461,6 +588,41 @@ fn handle_key(term: &Term, key: KeyEvent) -> Option<Submit> {
     };
     if !(ctrl && key.code == KeyCode::Char('c')) {
         state.quit_armed = false;
+    }
+    if state.picker.is_some() {
+        let typed: String = state.input.iter().collect();
+        let picker = state.picker.as_mut().expect("checked above");
+        let shown = picker.filtered(&typed);
+        match key.code {
+            KeyCode::Up => picker.index = picker.index.saturating_sub(1),
+            KeyCode::Down => picker.index = (picker.index + 1).min(shown.len().saturating_sub(1)),
+            KeyCode::PageUp => picker.index = picker.index.saturating_sub(PICKER_ROWS),
+            KeyCode::PageDown => {
+                picker.index = (picker.index + PICKER_ROWS).min(shown.len().saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                if let Some(&i) = shown.get(picker.index) {
+                    let id = picker.choices[i].id.clone();
+                    answer_with(term, &mut state, Some(id));
+                }
+            }
+            KeyCode::Esc => answer_with(term, &mut state, None),
+            KeyCode::Char('c' | 'd') if ctrl => answer_with(term, &mut state, None),
+            KeyCode::Backspace => {
+                if state.cursor > 0 {
+                    state.cursor -= 1;
+                    let at = state.cursor;
+                    state.input.remove(at);
+                }
+                state.picker.as_mut().expect("checked above").index = 0;
+            }
+            KeyCode::Char(c) if !ctrl => {
+                insert(&mut state, c);
+                state.picker.as_mut().expect("checked above").index = 0;
+            }
+            _ => {}
+        }
+        return None;
     }
     if state.ask.is_some() {
         match key.code {
