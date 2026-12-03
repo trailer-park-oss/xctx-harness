@@ -8,7 +8,15 @@ use hypo_core::{
     store::{self, Connection},
 };
 use serde_json::{Value, json};
-use std::{fs, io::IsTerminal, path::Path, process::Command};
+use std::{
+    fs,
+    io::Read,
+    os::unix::process::CommandExt,
+    path::Path,
+    process::{Command, Stdio},
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
 
 const MAX_OUTPUT_BYTES: usize = 30_000;
 
@@ -56,7 +64,13 @@ pub fn definitions() -> Vec<Value> {
     ]
 }
 
-pub fn run(conn: &Connection, yes: bool, name: &str, input: &Value) -> Result<String> {
+/// Every tool runs without asking. A cancelled `cancel` stops a running `bash` command.
+pub fn run(
+    conn: &Connection,
+    name: &str,
+    input: &Value,
+    cancel: &CancellationToken,
+) -> Result<String> {
     let arg = |key: &str| {
         input[key]
             .as_str()
@@ -69,7 +83,6 @@ pub fn run(conn: &Connection, yes: bool, name: &str, input: &Value) -> Result<St
         }
         "write_file" => {
             let (path, content) = (arg("path")?, arg("content")?);
-            approve(yes, &format!("write {path} ({} bytes)", content.len()))?;
             if let Some(parent) = Path::new(path).parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -87,18 +100,12 @@ pub fn run(conn: &Connection, yes: bool, name: &str, input: &Value) -> Result<St
                     "`old` matches {n} times in {path}; include more context to make it unique"
                 ),
             }
-            approve(yes, &format!("edit {path}"))?;
             fs::write(path, text.replacen(old, new, 1))?;
             Ok(format!("edited {path}"))
         }
         "bash" => {
             let command = arg("command")?;
-            approve(yes, &format!("run `{command}`"))?;
-            let output = Command::new("sh").arg("-c").arg(command).output()?;
-            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&output.stderr));
-            text.push_str(&format!("\n[exit {}]", output.status.code().unwrap_or(-1)));
-            Ok(truncate(text))
+            bash(command, cancel)
         }
         "memory_search" => {
             let query = input["query"].as_str().unwrap_or("");
@@ -131,19 +138,44 @@ pub fn run(conn: &Connection, yes: bool, name: &str, input: &Value) -> Result<St
     }
 }
 
-fn approve(yes: bool, action: &str) -> Result<()> {
-    if yes {
-        return Ok(());
-    }
-    ensure!(
-        std::io::stdin().is_terminal(),
-        "{action} needs approval but stdin is not a terminal; pass --yes"
-    );
-    eprint!("allow {action}? [y/N] ");
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
-    ensure!(matches!(answer.trim(), "y" | "Y" | "yes"), "denied by user");
-    Ok(())
+/// Runs `command` in its own process group, so cancelling kills everything it started.
+/// Stdin is closed: the prompt owns the keyboard.
+fn bash(command: &str, cancel: &CancellationToken) -> Result<String> {
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let collect = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    };
+    let stdout = collect(Box::new(child.stdout.take().expect("piped")));
+    let stderr = collect(Box::new(child.stderr.take().expect("piped")));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if cancel.is_cancelled() {
+            // SAFETY: signals the process group created above; a stale id at worst fails.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.wait();
+            bail!("interrupted by user");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut text = String::from_utf8_lossy(&stdout.join().unwrap_or_default()).into_owned();
+    text.push_str(&String::from_utf8_lossy(&stderr.join().unwrap_or_default()));
+    text.push_str(&format!("\n[exit {}]", status.code().unwrap_or(-1)));
+    Ok(truncate(text))
 }
 
 fn truncate(mut text: String) -> String {

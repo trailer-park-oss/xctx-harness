@@ -1,5 +1,5 @@
-//! Ctrl-C. During a turn it cancels that turn and the REPL carries on; at the prompt it exits.
-//! The terminal also sends SIGINT to a running command, so it stops too.
+//! Interrupts. Ctrl-C (SIGINT, one-shot mode) or Esc/Ctrl-C at the pinned prompt cancels the
+//! running turn; with no turn running, SIGINT exits. A running `bash` command is killed with it.
 
 use anyhow::{Context as _, Result};
 use std::sync::{Mutex, MutexGuard};
@@ -28,4 +28,11 @@ pub fn begin() -> CancellationToken {
 
 pub fn end() {
     *turn() = None;
+}
+
+/// Cancel the running turn, if any.
+pub fn cancel() {
+    if let Some(token) = turn().as_ref() {
+        token.cancel();
+    }
 }

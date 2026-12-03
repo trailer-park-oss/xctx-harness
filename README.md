@@ -6,7 +6,7 @@ Models and logins come from [pi-ai](https://github.com/yannelli/pi-rust), so any
 
 ## Status
 
-Early. The Anthropic path is tested against a mock server. The Cursor login starts correctly, but I haven't completed a browser login or run a live Cursor session yet.
+Early. The Anthropic path is tested against a mock server. Live sessions run through a Cursor login, including steering, queueing and interrupts.
 
 ## Build
 
@@ -35,14 +35,57 @@ export ANTHROPIC_API_KEY=...
 ## Run
 
 ```sh
-harness "explain what src/main.rs does"     # one-shot
 harness                                     # interactive session
+harness "explain what src/main.rs does"     # one-shot
 harness --model cursor/claude-sonnet-5 ...  # pick a model
 ```
 
 `--model` takes `provider/id`, a plain id, or part of a name. The default is `anthropic/claude-sonnet-5-5`. You can also set `HARNESS_MODEL`.
 
-The interactive prompt has line editing and persistent history (arrow keys, Ctrl-R). Commands: `/help`, `/clear` (forget the conversation), `/model`, `/exit`. Ctrl-D quits. Ctrl-C while the model is working stops that turn and drops it from the conversation; at the prompt it clears the line.
+## The interactive session
+
+```text
+  ◆ harness  cursor/ · ~/code/app · session c820e386
+  12 new records indexed · /help for commands and keys
+
+❯ run the tests and fix what fails
+
+  I'll run the test suite first.
+
+  ● Bash   cargo test
+    ⎿ exit 101 · 34 lines
+      test result: FAILED. 8 passed; 1 failed
+
+  ↳ also update the changelog  steer
+  ⠼ Running bash… 12s · esc to interrupt
+─────────────────────────────────────────────────────────
+❯ |
+  ⏎ steer this turn · tab queue for after · esc interrupt
+```
+
+Output scrolls above the prompt; the prompt stays at the bottom and keeps taking input while the agent works.
+
+| While the agent works | |
+| --- | --- |
+| `Enter` | **Steer.** The message joins the current turn at its next step: after the running tool, or when the reply ends. |
+| `Tab` | **Queue.** The message runs as a new prompt when the turn ends. Commands typed mid-turn are always queued. |
+| `Esc` or `Ctrl-C` | **Interrupt.** Stops the model call or kills the running command (its whole process group). The turn is dropped from the conversation; your typed text stays. |
+
+| At the prompt | |
+| --- | --- |
+| `↑` `↓` | History, kept between sessions |
+| `Tab` | Complete a command |
+| `Ctrl-J` | New line in the prompt |
+| `Ctrl-A` / `Ctrl-E` | Start / end of line |
+| `Ctrl-U` / `Ctrl-W` | Delete to start of line / previous word |
+| `Ctrl-C` | Clear the line; twice on an empty line quits |
+| `Ctrl-D` | Quit |
+
+Commands: `/help`, `/clear` (forget the conversation), `/model`, `/exit`.
+
+Each tool call is one line (`● Bash  cargo test`). Edits show the changed lines in red and green, commands show their exit code and last lines of output, and replies render headings, bold, code and bullets as they stream.
+
+## One-shot and piped
 
 Piped input works as a one-shot prompt, alone or after a prompt argument:
 
@@ -50,7 +93,7 @@ Piped input works as a one-shot prompt, alone or after a prompt argument:
 git diff | harness "review this"
 ```
 
-Without a terminal on stdin there is nobody to approve write, edit and bash calls, so pass `--yes` for those.
+In one-shot mode Ctrl-C stops the turn and exits with `130`.
 
 Exit codes: `0` success, `1` error, `130` interrupted. Colors are off when output is not a terminal or `NO_COLOR` is set.
 
@@ -68,7 +111,7 @@ The model can use:
 - `bash` for shell commands
 - `memory_search` for past sessions
 
-Writes, edits, and commands ask for confirmation first. Pass `--yes` to skip the prompts.
+Tools never ask for approval: writes, edits and commands run immediately in the working directory. Use it in a repository you can reset. `bash` runs with stdin closed, in its own process group, so an interrupt kills everything it started.
 
 One message can trigger at most 40 model calls. That keeps a runaway loop from running forever.
 
@@ -88,13 +131,54 @@ The data directory is `~/.local/share/hypomnema`, or `$HYPOMNEMA_DATA_DIR` if se
 - `models.json`: optional, adds or overrides providers and models, using pi-ai's format
 - `harness-sessions/`: session logs
 
+## `hypo`: search and resume past sessions
+
+The `hypo` binary in `crates/hypo-core` works on the same index the harness uses.
+
+```sh
+cargo build --release -p hypo-core   # binary: target/release/hypo
+
+hypo sync               # index the last 30 days (--days N for more)
+hypo                    # recent sessions in this folder, else everywhere
+hypo search auth bug    # sessions matching the words, matches highlighted
+hypo ls --here          # recent sessions in this folder only
+hypo resume             # pick a recent session and continue it in its own tool
+hypo resume redis       # pick among sessions matching "redis"
+hypo resume 7f80dd81    # resume by id prefix
+```
+
+Results are grouped by day, with one color per source. `resume` starts `agent`, `claude`, `codex` or `copilot` in the session's folder. Short forms: `s`, `ls`, `r`, `-n` for the limit. `search` and `ls` take `--json`.
+
 ## Development
 
 ```sh
 cargo test --workspace
+cargo clippy --all-targets
 ```
 
 The crates are:
 
-- `crates/harness`: the agent, tools, and CLI
-- `crates/hypo-core`: session parsing, the search index, and redaction
+- `crates/harness`: the agent, tools, and CLI (`term.rs` is the pinned prompt, `render.rs` the markdown styling)
+- `crates/hypo-core`: session parsing, the search index, redaction, the `hypo` CLI, and shared terminal styling (`ui.rs`)
+
+## Testing it by hand
+
+Build, sign in, and work in a scratch folder, since tools run without asking:
+
+```sh
+cargo build -p harness -p hypo-core
+harness login cursor                       # once
+mkdir -p /tmp/try && cd /tmp/try
+~/path/to/xctx-harness/target/debug/harness --model cursor/
+```
+
+Then check each behavior:
+
+1. **Prompt at the bottom.** Ask `run the bash command "sleep 8; echo first" then answer in one line`. While it works, type text: it stays in the prompt under the status line.
+2. **Steer.** Type `also run echo steered` and press Enter. A `↳ steer` line appears, and after the first command finishes the agent runs the second one.
+3. **Queue.** During a turn, type `then say bye` and press Tab. A `⇥ queued` line appears and runs as its own prompt after the turn.
+4. **Interrupt.** Ask it to run `sleep 120`, then press Esc. You see `■ Interrupted`, and `pgrep -fl "sleep 120"` finds nothing.
+5. **No approvals and diffs.** Ask it to change a word in a file with `edit_file`. It edits right away and shows `- old` / `+ new`.
+6. **One-shot and pipes.** `echo "hello world" | harness --model cursor/ "count the words"` prints the answer and exits `0`. Ctrl-C during a one-shot exits `130`.
+7. **History and keys.** Up arrow brings back earlier prompts, `/he` plus Tab completes `/help`, Ctrl-C twice on an empty line quits.
+8. **hypo.** `hypo sync`, then `hypo`, `hypo search steered`, and `hypo resume` (pick a number, or `q` to cancel).

@@ -2,7 +2,8 @@
 //!
 //! Pipeline: `parse` (transcripts -> `Record`s) -> `store` (SQLite) -> `search` (sessions).
 //! `redact` scrubs credentials before text leaves the process; `resume` maps a
-//! session to the native harness command that continues it.
+//! session to the native harness command that continues it; `ui` renders
+//! them in the terminal.
 
 pub mod parse;
 pub mod record;
@@ -10,6 +11,7 @@ pub mod redact;
 pub mod resume;
 pub mod search;
 pub mod store;
+pub mod ui;
 
 use std::path::PathBuf;
 

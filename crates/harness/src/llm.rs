@@ -126,7 +126,8 @@ fn to_messages(messages: &[Value], model: &Model) -> Vec<Message> {
             Some("user") => match &message["content"] {
                 Value::String(text) => converted.push(Message::user(text)),
                 Value::Array(blocks) => {
-                    for block in blocks {
+                    // Tool results, then any text the user sent mid-turn (steering).
+                    for block in blocks.iter().filter(|b| b["type"] != "text") {
                         let id = block["tool_use_id"].as_str().unwrap_or_default().to_owned();
                         converted.push(Message::ToolResult(ToolResultMessage {
                             tool_name: names.get(&id).cloned().unwrap_or_default(),
@@ -137,6 +138,9 @@ fn to_messages(messages: &[Value], model: &Model) -> Vec<Message> {
                             is_error: block["is_error"].as_bool().unwrap_or(false),
                             ..ToolResultMessage::default()
                         }));
+                    }
+                    for block in blocks.iter().filter(|b| b["type"] == "text") {
+                        converted.push(Message::user(block["text"].as_str().unwrap_or_default()));
                     }
                 }
                 _ => {}
@@ -203,5 +207,28 @@ mod tests {
         assert_eq!(result.tool_call_id, "call_1");
         assert_eq!(result.tool_name, "read_file");
         assert_eq!(result.content, vec![ContentBlock::text("hello")]);
+    }
+
+    #[test]
+    fn steering_text_follows_the_tool_results() {
+        let model = pi_ai::models::builtin_models()
+            .iter()
+            .find(|model| model.provider == "anthropic" && model.id == "claude-sonnet-5-5")
+            .expect("model is in the builtin catalog")
+            .clone();
+        let messages = [
+            json!({ "role": "user", "content": "go" }),
+            json!({ "role": "assistant", "content": [
+                { "type": "tool_use", "id": "call_1", "name": "bash", "input": { "command": "ls" } }
+            ] }),
+            json!({ "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "call_1", "content": "a", "is_error": false },
+                { "type": "text", "text": "also check b" }
+            ] }),
+        ];
+        let converted = to_messages(&messages, &model);
+        assert_eq!(converted.len(), 4);
+        assert!(matches!(converted[2], Message::ToolResult(_)));
+        assert!(matches!(converted[3], Message::User(_)));
     }
 }

@@ -75,7 +75,7 @@ pub fn search(records: &[Record], query: &str, limit: usize) -> Vec<SessionHit> 
                 day: latest.day.clone(),
                 turns: indexes.len(),
                 title: compact(&records[*first_user].text, 100),
-                snippet: compact(&records[best].text, 240),
+                snippet: excerpt(&records[best].text, &terms, 240),
                 matched: if terms.is_empty() {
                     "Recent"
                 } else {
@@ -114,6 +114,34 @@ fn quality(terms: &[&str], phrase: &str, text: &str) -> Option<usize> {
     }
 }
 
+/// Like `compact`, but a long text is cut around the first query term so the match survives.
+fn excerpt(text: &str, terms: &[&str], limit: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = text.chars().collect();
+    let lowered: Vec<char> = chars.iter().flat_map(|c| c.to_lowercase()).collect();
+    // Lowercasing can change length (rare); then fall back to keeping both ends.
+    if chars.len() <= limit || lowered.len() != chars.len() {
+        return compact(&text, limit);
+    }
+    let lowered: String = lowered.into_iter().collect();
+    let Some(at) = terms
+        .iter()
+        .filter_map(|t| lowered.find(t))
+        .min()
+        .map(|byte| lowered[..byte].chars().count())
+    else {
+        return compact(&text, limit);
+    };
+    let start = at.saturating_sub(limit / 3).min(chars.len() - limit);
+    let end = start + limit;
+    format!(
+        "{}{}{}",
+        if start > 0 { "… " } else { "" },
+        chars[start..end].iter().collect::<String>(),
+        if end < chars.len() { " …" } else { "" }
+    )
+}
+
 /// Collapse whitespace; keep both ends of long text.
 pub fn compact(text: &str, limit: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -127,4 +155,18 @@ pub fn compact(text: &str, limit: usize) -> String {
         chars[..half].iter().collect::<String>(),
         chars[chars.len() - half..].iter().collect::<String>()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::excerpt;
+
+    #[test]
+    fn excerpt_keeps_the_match() {
+        let text = format!("{} needle {}", "a ".repeat(300), "b ".repeat(300));
+        let cut = excerpt(&text, &["needle"], 60);
+        assert!(cut.contains("needle"), "{cut}");
+        assert!(cut.starts_with("… ") && cut.ends_with(" …"));
+        assert_eq!(excerpt("short text", &["text"], 60), "short text");
+    }
 }

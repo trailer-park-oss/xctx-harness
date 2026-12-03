@@ -11,3 +11,8 @@ pub fn command(source: &str, session: &str) -> Result<Vec<String>> {
     };
     Ok(vec![executable.into(), flag.into(), session.into()])
 }
+
+/// Whether `command` can resume sessions from `source`.
+pub fn supported(source: &str) -> bool {
+    matches!(source, "Cursor" | "Claude" | "Codex" | "Copilot")
+}

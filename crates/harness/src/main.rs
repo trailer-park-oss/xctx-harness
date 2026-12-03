@@ -2,9 +2,10 @@ mod agent;
 mod interrupt;
 mod llm;
 mod providers;
+mod render;
 mod session;
+mod term;
 mod tools;
-mod ui;
 
 use agent::Agent;
 use anyhow::{Result, bail};
@@ -16,21 +17,33 @@ use hypo_core::{
     redact::redact,
     search,
     store::{self, Connection},
+    ui,
 };
 use llm::Llm;
-use rustyline::{DefaultEditor, error::ReadlineError};
 use session::SessionLog;
 use std::{
     fmt::Write,
     io::{IsTerminal, Read},
+    os::unix::fs::PermissionsExt,
     path::Path,
 };
+use term::Submit;
 
-const REPL_HELP: &str = "/help   show this help\n\
-/clear  forget the conversation\n\
-/model  show the model in use\n\
-/exit   quit (also Ctrl-D)\n\
-Ctrl-C  stop the current turn, or clear the input line";
+const REPL_HELP: &str = "/help   show this help
+/clear  forget the conversation
+/model  show the model in use
+/exit   quit (also Ctrl-D)
+
+While the agent works:
+Enter   steer: the message joins the current turn at its next step
+Tab     queue: the message runs as a new prompt after the turn
+Esc     interrupt the model or the running command (also Ctrl-C)
+
+At the prompt: arrows for history, Tab completes a command, Ctrl-J adds a line,
+Ctrl-A/E start/end, Ctrl-U/W delete to start/word, Ctrl-C clears (twice quits).";
+
+/// Commands Tab can complete.
+const COMMANDS: &[&str] = &["/help", "/clear", "/model", "/exit", "/quit"];
 
 const BASE_PROMPT: &str = "You are a coding agent running in the user's terminal. \
 Use the tools to inspect and change files in the working directory. Be concise. \
@@ -71,9 +84,6 @@ struct Cli {
     /// Model: `provider/id`, an id, or a substring of either. Any provider in the catalog works.
     #[arg(long, env = "HARNESS_MODEL", default_value = DEFAULT_MODEL)]
     model: String,
-    /// Run write/edit/bash tools without asking.
-    #[arg(long)]
-    yes: bool,
     /// Skip indexing recent sessions at startup.
     #[arg(long)]
     no_sync: bool,
@@ -91,7 +101,7 @@ enum Command {
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("{} {error:#}", ui::red("error:"));
+        eprintln!("{}", ui::failure(&format!("{error:#}")));
         std::process::exit(1);
     }
 }
@@ -131,22 +141,47 @@ fn run() -> Result<()> {
     let model = providers::select_model(&registry, &cli.model)?;
     let llm = Llm::new(model, providers::resolver(&registry))?;
 
+    let interactive = prompt.is_empty();
+    if interactive && !std::io::stdout().is_terminal() {
+        bail!("an interactive session needs a terminal; pass a prompt instead");
+    }
     let mut conn = store::open()?;
+    let mut memory = "sync skipped".to_owned();
     if !cli.no_sync {
+        let mut spinner = ui::Spinner::start("Indexing recent sessions…");
         let records = parse::collect(Local::now().date_naive() - Days::new(SYNC_DAYS - 1));
         let changed = store::store(&mut conn, &records)?;
-        eprintln!("hypomnema: {changed} new records indexed");
+        spinner.stop();
+        memory = format!("{changed} new records indexed");
+        if !interactive {
+            eprintln!("{}", ui::dim(&format!("hypomnema: {memory}")));
+        }
     }
     let cwd = std::env::current_dir()?;
     let system = system_prompt(&conn, &cwd)?;
-    let mut agent = Agent::new(llm, system, conn, cli.yes, SessionLog::new(&cwd));
+    let mut agent = Agent::new(llm, system, conn, SessionLog::new(&cwd));
 
-    if !prompt.is_empty() {
+    if !interactive {
         if !agent.turn(&prompt)? {
             std::process::exit(130);
         }
         return Ok(());
     }
+    eprintln!();
+    eprintln!(
+        "  {}  {} {}",
+        ui::accent(&ui::bold("◆ harness")),
+        ui::bold(&cli.model),
+        ui::dim(&format!(
+            "· {} · session {}",
+            ui::tilde(&cwd.to_string_lossy()),
+            ui::short_id(&agent.log.id)
+        ))
+    );
+    eprintln!(
+        "  {}",
+        ui::dim(&format!("{memory} · /help for commands and keys"))
+    );
     repl(&mut agent, &cli.model)
 }
 
@@ -157,43 +192,68 @@ fn slash_command(line: &str) -> Option<&str> {
 }
 
 fn repl(agent: &mut Agent, model: &str) -> Result<()> {
-    let history = store::data_dir().join("history");
-    let mut editor = DefaultEditor::new()?;
-    let _ = editor.load_history(&history);
-    eprintln!(
-        "session {} (/help for commands, Ctrl-D to quit)",
-        agent.log.id
-    );
+    let history_path = store::data_dir().join("history");
+    let prompts = term::start(load_history(&history_path), COMMANDS)?;
     loop {
-        let line = match editor.readline("> ") {
-            Ok(line) => line,
-            Err(ReadlineError::Interrupted) => continue,
-            Err(ReadlineError::Eof) => break,
-            Err(error) => return Err(error.into()),
-        };
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+        if term::exiting() {
+            break;
         }
-        let _ = editor.add_history_entry(line);
-        match slash_command(line) {
+        // Prompts queued with Tab, or steering an interrupt left unused, run first.
+        let line = match term::next_queued() {
+            Some(line) => line,
+            None => match prompts.recv() {
+                Ok(Submit::Prompt(line)) => line,
+                Ok(Submit::Exit) | Err(_) => break,
+            },
+        };
+        term::note(&format!("\n{} {}\n", ui::accent("❯"), ui::bold(&line)));
+        let say = |text: &str| term::note(&format!("{text}\n"));
+        match slash_command(&line) {
             Some("/exit" | "/quit") => break,
             Some("/clear") => {
                 agent.clear();
-                eprintln!("conversation cleared");
+                say(&ui::dim("conversation cleared"));
             }
-            Some("/model") => eprintln!("{model}"),
-            Some("/help") => eprintln!("{REPL_HELP}"),
-            Some(other) => eprintln!("unknown command {other}; try /help"),
-            None => {
-                if let Err(error) = agent.turn(line) {
-                    eprintln!("{} {error:#}", ui::red("error:"));
+            Some("/model") => say(model),
+            Some("/help") => {
+                for help in REPL_HELP.lines() {
+                    say(&format!("  {}", ui::dim(help)));
                 }
+            }
+            Some(other) => say(&ui::failure(&format!("unknown command {other}; try /help"))),
+            None => {
+                if let Err(error) = agent.turn(&line) {
+                    say(&ui::failure(&format!("{error:#}")));
+                }
+                term::requeue_steer();
             }
         }
     }
-    let _ = editor.save_history(&history);
+    let history = term::stop();
+    save_history(&history_path, &history);
     Ok(())
+}
+
+/// One prompt per line, newlines inside a prompt stored as `\\n`. Also reads rustyline's
+/// older format, whose first line is `#V2`.
+fn load_history(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.is_empty() && *line != "#V2")
+        .map(|line| line.replace("\\n", "\n"))
+        .collect()
+}
+
+fn save_history(path: &Path, history: &[String]) {
+    // ponytail: unbounded history file; trim to the last N prompts if it ever matters.
+    let text: String = history
+        .iter()
+        .map(|prompt| format!("{}\n", prompt.replace('\n', "\\n")))
+        .collect();
+    if std::fs::write(path, text).is_ok() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
 }
 
 /// Base prompt plus the latest sessions recorded in this folder, so the model starts with context.
