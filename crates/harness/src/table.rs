@@ -37,7 +37,7 @@ pub fn is_header(first: &str, second: &str) -> bool {
 
 /// Draw `lines` (header, delimiter, then rows) in at most `width` columns. One string per
 /// output line, without indent or trailing newline.
-pub fn render(lines: &[String], width: usize) -> Vec<String> {
+pub fn render(lines: &[String], width: usize, color: bool) -> Vec<String> {
     let mut rows: Vec<Vec<String>> = lines.iter().map(|l| split_cells(l)).collect();
     // Row 1 is the delimiter row; it only carries the alignments.
     let aligns: Vec<Align> = rows.remove(1).iter().map(|c| align(c)).collect();
@@ -84,7 +84,9 @@ pub fn render(lines: &[String], width: usize) -> Vec<String> {
         for l in 0..height {
             let mut line = bar.clone();
             for (i, cell) in row.iter().enumerate() {
-                let text = cell.get(l).map_or_else(String::new, |s| paint(s, r == 0));
+                let text = cell
+                    .get(l)
+                    .map_or_else(String::new, |s| paint(s, r == 0, color));
                 let used = cell.get(l).map_or(0, text_width);
                 let fill = widths[i].saturating_sub(used);
                 let (left, right) = match aligns.get(i).copied().unwrap_or(Align::Left) {
@@ -290,7 +292,10 @@ fn wrap(paragraphs: &[Vec<Styled>], width: usize) -> Vec<Styled> {
 }
 
 /// A line with its styles as escape sequences; the header row is bold and colored.
-fn paint(line: &Styled, header: bool) -> String {
+fn paint(line: &Styled, header: bool, color: bool) -> String {
+    if !color {
+        return line.iter().map(|&(c, _)| c).collect();
+    }
     if header {
         let text: String = line.iter().map(|&(c, _)| c).collect();
         return format!("{HEADING}{text}{RESET}");
@@ -354,7 +359,7 @@ mod tests {
             "| Full 12% of basic | ~₹62.9 L |",
         ]);
         assert_eq!(
-            plain(render(&table, 80)),
+            plain(render(&table, 80, true)),
             [
                 "┌──────────────────────┬──────────┐",
                 "│ Structure            │      CTC │",
@@ -374,7 +379,7 @@ mod tests {
             "| Basic | The statutory minimum applies on both the employer and the employee side |",
             "| Full | Twelve percent of basic |",
         ]);
-        let out = plain(render(&table, 40));
+        let out = plain(render(&table, 40, true));
         assert!(out.iter().all(|l| ui::display_width(l) <= 40), "{out:#?}");
         assert!(out.len() > 6, "the long cell wraps onto more lines");
         assert!(out.iter().any(|l| l.contains("minimum")));
@@ -387,7 +392,7 @@ mod tests {
     #[test]
     fn inline_markup_is_styled_not_printed() {
         let table = lines(&["| a |", "|---|", "| **b** `c` x\\|y |"]);
-        let out = render(&table, 80);
+        let out = render(&table, 80, true);
         let text = plain(out.clone()).join("\n");
         assert!(text.contains("b c x|y"));
         assert!(!text.contains("**") && !text.contains('`'));
@@ -397,7 +402,7 @@ mod tests {
     #[test]
     fn br_starts_a_new_line_in_a_cell() {
         let table = lines(&["| a |", "|---|", "| one<br>two |"]);
-        let out = plain(render(&table, 80));
+        let out = plain(render(&table, 80, true));
         assert!(out.iter().any(|l| l.contains("one")));
         assert!(out.iter().any(|l| l.contains("two")));
         assert!(!out.iter().any(|l| l.contains("one") && l.contains("two")));
@@ -415,7 +420,7 @@ mod tests {
     #[test]
     fn a_word_longer_than_its_column_breaks() {
         let table = lines(&["| id |", "|---|", "| abcdefghijklmnopqrstuvwxyz |"]);
-        let out = plain(render(&table, 14));
+        let out = plain(render(&table, 14, true));
         assert!(out.iter().all(|l| ui::display_width(l) <= 14), "{out:#?}");
         let joined: String = out.concat();
         assert!(["abcde", "vwxyz"].iter().all(|part| joined.contains(part)));

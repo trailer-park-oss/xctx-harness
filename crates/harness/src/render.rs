@@ -3,7 +3,7 @@
 //! terminal with the indent kept. In a terminal that advertises it (`XCTX_GRAPHICS`), fenced
 //! `svg` and `mermaid` blocks become inline images (see `diagram`). Works on arbitrary chunk
 //! boundaries by holding back the few characters that could still start a marker, and a
-//! trailing partial word. Without color the text passes through.
+//! trailing partial word. Styling is omitted without color, but structural rendering still works.
 
 use crate::{diagram, table};
 use hypo_core::ui;
@@ -52,20 +52,14 @@ impl Markdown {
     }
 
     pub fn feed(&mut self, delta: &str) -> String {
-        if !self.color {
-            return delta.to_owned();
-        }
         self.buf.push_str(delta);
         self.render(false)
     }
 
     /// Flushes held-back text and resets styles.
     pub fn finish(&mut self) -> String {
-        if !self.color {
-            return String::new();
-        }
         let mut out = self.render(true);
-        if self.bold || self.code || self.fence {
+        if self.color && (self.bold || self.code || self.fence) {
             out.push_str(RESET);
         }
         out
@@ -143,13 +137,17 @@ impl Markdown {
                 }
                 self.line_start = false;
                 if self.fence {
-                    out.push_str(CODE);
+                    if self.color {
+                        out.push_str(CODE);
+                    }
                     continue;
                 }
                 let hashes = self.buf.chars().take_while(|&c| c == '#').count();
                 if (1..=6).contains(&hashes) && self.buf[hashes..].starts_with(' ') {
                     self.buf.drain(..=hashes);
-                    out.push_str(HEADING);
+                    if self.color {
+                        out.push_str(HEADING);
+                    }
                     self.bold = true;
                 } else if self.buf.starts_with("- ")
                     || (self.buf.starts_with("* ") && !self.buf.starts_with("**"))
@@ -166,7 +164,7 @@ impl Markdown {
             match c {
                 '\n' => {
                     self.buf.drain(..1);
-                    if self.bold || self.code || self.fence {
+                    if self.color && (self.bold || self.code || self.fence) {
                         out.push_str(RESET);
                     }
                     self.bold = false;
@@ -180,7 +178,9 @@ impl Markdown {
                     if self.buf.starts_with("**") {
                         self.buf.drain(..2);
                         self.bold = !self.bold;
-                        out.push_str(if self.bold { "\x1b[1m" } else { "\x1b[22m" });
+                        if self.color {
+                            out.push_str(if self.bold { "\x1b[1m" } else { "\x1b[22m" });
+                        }
                     } else if self.buf.len() == 1 && !flush {
                         break; // maybe the first half of `**`
                     } else {
@@ -191,8 +191,10 @@ impl Markdown {
                 '`' if !self.fence => {
                     self.buf.drain(..1);
                     self.code = !self.code;
-                    out.push_str(if self.code { CODE } else { "\x1b[39m" });
-                    if !self.code && self.bold {
+                    if self.color {
+                        out.push_str(if self.code { CODE } else { "\x1b[39m" });
+                    }
+                    if self.color && !self.code && self.bold {
                         out.push_str("\x1b[1m");
                     }
                 }
@@ -265,7 +267,11 @@ impl Markdown {
 
     /// Draw the collected table and return to the start of an indented line.
     fn show_table(&mut self, out: &mut String) {
-        let lines = table::render(&std::mem::take(&mut self.table), self.width - INDENT.len());
+        let lines = table::render(
+            &std::mem::take(&mut self.table),
+            self.width - INDENT.len(),
+            self.color,
+        );
         out.push_str(&lines.join(&format!("\n{INDENT}")));
         out.push('\n');
         out.push_str(INDENT);
@@ -291,13 +297,15 @@ impl Markdown {
             let word = ui::display_width(piece.trim_end());
             if !self.fence && self.col > INDENT.len() && self.col + word > self.width {
                 // Close styles for the line break, then reopen them on the new line.
-                out.push_str(RESET);
+                if self.color {
+                    out.push_str(RESET);
+                }
                 out.push('\n');
                 out.push_str(INDENT);
-                if self.bold {
+                if self.color && self.bold {
                     out.push_str("\x1b[1m");
                 }
-                if self.code {
+                if self.color && self.code {
                     out.push_str(CODE);
                 }
                 self.col = INDENT.len();
@@ -468,11 +476,20 @@ mod tests {
     }
 
     #[test]
-    fn plain_when_color_is_off() {
+    fn structure_still_renders_when_color_is_off() {
         let mut md = Markdown {
             color: false,
+            graphics: diagram::Graphics::parse("svg"),
             ..Markdown::new()
         };
-        assert_eq!(md.feed("**x**"), "**x**");
+        let mut out = md.feed(
+            "**x**\n\n| A | B |\n|---|---|\n| one | two |\n\n```svg\n\
+             <svg viewBox=\"0 0 10 10\"></svg>\n```\n",
+        );
+        out.push_str(&md.finish());
+        assert!(!out.contains("\x1b["));
+        assert!(out.contains("┌"), "{out:?}");
+        assert!(!out.contains("|---|"), "{out:?}");
+        assert!(out.contains("\x1b]7770;kind=svg,"), "{out:?}");
     }
 }

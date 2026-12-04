@@ -222,9 +222,7 @@ fn startup_model(registry: &ModelRegistry, pattern: Option<&str>) -> Result<Mode
 /// Base prompt plus the latest sessions recorded in this folder, so the model starts with context.
 fn system_prompt(conn: &Connection, cwd: &Path) -> Result<String> {
     let mut prompt = format!("{BASE_PROMPT}\n\nWorking directory: {}\n", cwd.display());
-    if ui::color() {
-        prompt.push_str(&diagram::Graphics::from_env().hint());
-    }
+    prompt.push_str(&diagram::Graphics::from_env().hint());
     let records = store::load_folder(conn, &cwd.to_string_lossy())?;
     let recent = search::search(&records, "", 5);
     if !recent.is_empty() {
