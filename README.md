@@ -46,7 +46,7 @@ harness "explain what src/main.rs does"     # one-shot
 harness --model cursor/claude-sonnet-5 ...  # pick a model
 ```
 
-`--model` takes `provider/id`, a plain id, or part of a name. The default is `anthropic/claude-sonnet-5-5`. You can also set `HARNESS_MODEL`.
+`--model` takes `provider/id`, a plain id, or part of a name. Without it, the harness starts on the model you last switched to, or `anthropic/claude-sonnet-5-5` on first run. You can also set `HARNESS_MODEL`.
 
 ## The interactive session
 
@@ -120,6 +120,7 @@ Every session is also logged as JSONL under `harness-sessions/` in the data dire
 The data directory is `~/.local/share/hypomnema`, or `$HYPOMNEMA_DATA_DIR` if set.
 
 - `auth.json`: saved logins
+- `last-model`: the model you last switched to
 - `models.json`: optional, adds or overrides providers and models, using pi-ai's format
 - `harness-sessions/`: session logs
 

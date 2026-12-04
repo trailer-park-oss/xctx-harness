@@ -66,8 +66,9 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
     /// Model: `provider/id`, an id, or a substring of either. Any provider in the catalog works.
-    #[arg(long, env = "HARNESS_MODEL", default_value = DEFAULT_MODEL)]
-    model: String,
+    /// Default: the model you last switched to.
+    #[arg(long, env = "HARNESS_MODEL")]
+    model: Option<String>,
     /// Skip indexing recent sessions at startup.
     #[arg(long)]
     no_sync: bool,
@@ -126,7 +127,15 @@ fn run() -> Result<()> {
         }
     }
     let registry = providers::registry();
-    let model = providers::select_model(&registry, &cli.model)?;
+    let model = match cli.model.as_deref() {
+        Some(pattern) => providers::select_model(&registry, pattern)?,
+        None => match providers::last_model()
+            .and_then(|name| providers::select_model(&registry, &name).ok())
+        {
+            Some(model) => model,
+            None => providers::select_model(&registry, DEFAULT_MODEL)?,
+        },
+    };
     let llm = Llm::new(model, providers::resolver(&registry));
 
     let interactive = prompt.is_empty();

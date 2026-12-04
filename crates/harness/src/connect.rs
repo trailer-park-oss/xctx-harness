@@ -97,6 +97,7 @@ pub fn model(agent: &mut Agent, registry: &ModelRegistry, arg: &str) -> Result<(
         providers::select_model(registry, arg)?
     };
     agent.llm = Llm::new(model, providers::resolver(registry));
+    providers::remember_model(&agent.llm.name());
     let note = match agent.llm.check() {
         Ok(()) => String::new(),
         Err(_) => format!(" · {}", ui::yellow("not signed in, try /login or /key")),
@@ -121,6 +122,7 @@ fn use_provider(
         && let Some(model) = default_model(registry, provider)
     {
         agent.llm = Llm::new(model.clone(), providers::resolver(registry));
+        providers::remember_model(&agent.llm.name());
     }
     let now = match agent.llm.check() {
         Ok(()) => format!("using {}", ui::bold(&agent.llm.name())),

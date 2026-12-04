@@ -39,6 +39,19 @@ pub fn registry() -> ModelRegistry {
     registry
 }
 
+/// The model the user last switched to (`provider/id`), so a restart resumes it.
+pub fn last_model() -> Option<String> {
+    let text = std::fs::read_to_string(data_dir().join("last-model")).ok()?;
+    let name = text.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+pub fn remember_model(name: &str) {
+    if let Err(error) = std::fs::write(data_dir().join("last-model"), format!("{name}\n")) {
+        eprintln!("warning: could not save the model choice: {error}");
+    }
+}
+
 /// `pattern` is `provider/id`, an exact model id, or a substring of an id or name.
 pub fn select_model(registry: &ModelRegistry, pattern: &str) -> Result<Model> {
     registry
