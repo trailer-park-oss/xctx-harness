@@ -137,20 +137,27 @@ impl Block {
                 }
             },
         };
-        let cols = width.clamp(10, MAX_COLS);
-        let rows = rows_for_svg(&svg, cols, terminal_rows());
+        let (cols, rows) = box_for_svg(&svg, width.clamp(10, MAX_COLS), terminal_rows());
         let mut out = sequence(Kind::Svg, &svg, cols, rows);
         out.push_str(&"\n".repeat(rows));
         out
     }
 }
 
-fn rows_for_svg(svg: &str, cols: usize, terminal_rows: usize) -> usize {
-    let most = terminal_rows.saturating_sub(8).clamp(6, 30);
-    let wanted = svg_aspect(svg)
-        .map(|aspect| (cols as f64 / aspect / CELL_ASPECT).ceil() as usize)
-        .unwrap_or(12);
-    wanted.clamp(4, most)
+/// The box, in cells, the SVG fits into without distortion. xctx stretches an image to its box, so
+/// the box keeps the SVG's aspect: it is `max_cols` wide when that fits within the terminal's
+/// height, and otherwise shorter than it is wide.
+fn box_for_svg(svg: &str, max_cols: usize, terminal_rows: usize) -> (usize, usize) {
+    let most_rows = terminal_rows.saturating_sub(8).max(6);
+    let Some(aspect) = svg_aspect(svg) else {
+        return (max_cols, 12.min(most_rows));
+    };
+    // A cell is CELL_ASPECT times as tall as wide, so `c` by `r` cells has aspect `c / (r * CELL_ASPECT)`.
+    let rows = most_rows
+        .min((max_cols as f64 / (aspect * CELL_ASPECT)).floor() as usize)
+        .max(1);
+    let cols = ((rows as f64 * CELL_ASPECT * aspect).round() as usize).clamp(1, max_cols);
+    (cols, rows)
 }
 
 fn terminal_rows() -> usize {
@@ -249,16 +256,17 @@ mod tests {
     }
 
     #[test]
-    fn rows_follow_the_svg_aspect_ratio() {
-        let mut block = Block::new(Kind::Svg);
-        block.source =
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200"></svg>"#.into();
-        // 80 columns wide, twice as wide as tall, cells twice as tall as wide: 20 rows.
-        assert_eq!(rows_for_svg(&block.source, 80, 60), 20);
-        // The terminal's height caps the box.
-        assert_eq!(rows_for_svg(&block.source, 80, 20), 12);
-        block.source = r#"<svg width="300px" height="300"></svg>"#.into();
-        assert_eq!(rows_for_svg(&block.source, 40, 60), 20);
+    fn the_box_keeps_the_svg_aspect_ratio() {
+        let wide = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200"></svg>"#;
+        // Twice as wide as tall, cells twice as tall as wide: 80 columns is 20 rows.
+        assert_eq!(box_for_svg(wide, 80, 60), (80, 20));
+        // The terminal's height caps the rows; the columns shrink with them.
+        assert_eq!(box_for_svg(wide, 80, 20), (48, 12));
+        // Half as wide as tall: the 52-row cap sets the height, so the box is 52 columns, not 100.
+        let tall = r#"<svg width="300px" height="600"></svg>"#;
+        assert_eq!(box_for_svg(tall, 100, 60), (52, 52));
+        // With 30 columns available, the width sets the height instead.
+        assert_eq!(box_for_svg(tall, 30, 60), (30, 30));
     }
 
     #[test]
@@ -282,7 +290,7 @@ mod tests {
         let mut block = Block::new(Kind::Mermaid);
         block.source = "flowchart LR\n  a --> b\n".into();
         let out = block.show(60);
-        assert!(out.starts_with("\x1b]7771;kind=svg,cols=60,rows="));
+        assert!(out.starts_with("\x1b]7771;kind=svg,cols="));
         let rows = out.rsplit("\x1b\\").next().unwrap();
         assert!(rows.chars().all(|c| c == '\n') && !rows.is_empty());
     }
