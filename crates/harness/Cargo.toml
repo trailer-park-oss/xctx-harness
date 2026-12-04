@@ -7,6 +7,7 @@ description = "Minimal coding harness with hypomnema as built-in memory."
 [dependencies]
 anyhow = "1.0.105"
 async-trait = "0.1"
+base64 = "0.22"
 chrono = "0.4.45"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 clap_complete = "4.6.12"
@@ -15,8 +16,10 @@ ctrlc = "3"
 futures = "0.3"
 hypo-core = { version = "0.1.0", path = "../hypo-core" }
 libc = "0.2"
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 pi-ai = { git = "https://github.com/yannelli/pi-rust", rev = "af99c6c763adb18338549c9560b13829938d856a" }
 serde_json = "1.0.154"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 tokio-util = "0.7"
+unicode-width = "0.2"
 uuid = { version = "1.29.3", features = ["v4"] }

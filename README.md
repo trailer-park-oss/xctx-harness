@@ -77,6 +77,8 @@ Commands: `/help`, `/login`, `/key`, `/model`, `/status`, `/clear` (forget the c
 
 After each turn a footer shows the time, tokens used and the cost (`─ 4.2s · 12.4k in · 340 out · $0.0123`). The cost is what the provider reports, or the catalog price times the tokens; models with no listed price show tokens only.
 
+Markdown tables are sized to their contents, boxed, aligned and wrapped to the terminal width. In xctx, fenced `svg` and `mermaid` blocks render inline; other terminals receive the original code block. Mermaid is converted to SVG locally, without a browser or external service.
+
 Each tool call is one line (`● Bash  cargo test`). Edits show the changed lines in red and green, commands show their exit code and last lines of output, and replies render headings, bold, code and bullets as they stream.
 
 ## One-shot and piped

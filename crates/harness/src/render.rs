@@ -1,14 +1,17 @@
 //! Light markdown styling for streamed model text: headings, `**bold**`, `inline code`,
-//! fenced code blocks and `-` bullets, word-wrapped to the terminal with the indent kept.
-//! Works on arbitrary chunk boundaries by holding back the few characters that could still
-//! start a marker, and a trailing partial word. Without color the text passes through.
+//! fenced code blocks, `-` bullets and `|` tables (drawn as boxes), word-wrapped to the
+//! terminal with the indent kept. In a terminal that advertises it (`XCTX_GRAPHICS`), fenced
+//! `svg` and `mermaid` blocks become inline images (see `diagram`). Works on arbitrary chunk
+//! boundaries by holding back the few characters that could still start a marker, and a
+//! trailing partial word. Without color the text passes through.
 
+use crate::{diagram, table};
 use hypo_core::ui;
 
 const INDENT: &str = "  ";
-const CODE: &str = "\x1b[38;5;180m";
-const HEADING: &str = "\x1b[1;38;5;141m";
-const RESET: &str = "\x1b[0m";
+pub const CODE: &str = "\x1b[38;5;180m";
+pub const HEADING: &str = "\x1b[1;38;5;141m";
+pub const RESET: &str = "\x1b[0m";
 
 pub struct Markdown {
     buf: String,
@@ -22,6 +25,12 @@ pub struct Markdown {
     bold: bool,
     code: bool,
     fence: bool,
+    /// Image kinds the terminal can show.
+    graphics: diagram::Graphics,
+    /// Raw lines of the table being collected; drawn when the table ends.
+    table: Vec<String>,
+    /// The `svg` or `mermaid` block being collected; shown when its fence closes.
+    diagram: Option<diagram::Block>,
 }
 
 impl Markdown {
@@ -36,6 +45,9 @@ impl Markdown {
             bold: false,
             code: false,
             fence: false,
+            graphics: diagram::Graphics::from_env(),
+            table: Vec::new(),
+            diagram: None,
         }
     }
 
@@ -79,6 +91,31 @@ impl Markdown {
                     self.col = INDENT.len();
                     self.started = true;
                 }
+                if self.diagram.is_some() {
+                    // Whole lines only: the block is shown once its closing fence arrives.
+                    let Some(end) = self
+                        .buf
+                        .find('\n')
+                        .map(|i| i + 1)
+                        .or(flush.then_some(self.buf.len()))
+                    else {
+                        break;
+                    };
+                    let line: String = self.buf.drain(..end).collect();
+                    if line.trim() == "```" {
+                        self.show_diagram(&mut out);
+                    } else if let Some(block) = &mut self.diagram {
+                        block.source.push_str(&line);
+                    }
+                    continue;
+                }
+                if !self.fence && (!self.table.is_empty() || self.buf.starts_with('|')) {
+                    match self.table_step(flush, &mut out) {
+                        Step::Wait => break,
+                        Step::Again => continue,
+                        Step::Text => {}
+                    }
+                }
                 if self.buf.starts_with("```") {
                     let Some(end) = self
                         .buf
@@ -89,6 +126,12 @@ impl Markdown {
                         break;
                     };
                     let line: String = self.buf.drain(..end).collect();
+                    if !self.fence
+                        && let Some(kind) = self.graphics.kind(line.trim().trim_start_matches('`'))
+                    {
+                        self.diagram = Some(diagram::Block::new(kind));
+                        continue;
+                    }
                     self.fence = !self.fence;
                     out.push_str(&ui::dim(line.trim_end()));
                     if line.ends_with('\n') {
@@ -174,7 +217,71 @@ impl Markdown {
                 }
             }
         }
+        if flush {
+            if !self.table.is_empty() {
+                self.show_table(&mut out);
+            }
+            if self.diagram.is_some() {
+                self.show_diagram(&mut out);
+            }
+        }
         out
+    }
+
+    /// Collects table lines. A table needs its header and delimiter rows before it is
+    /// recognized; anything else starting with `|` is plain text.
+    fn table_step(&mut self, flush: bool, out: &mut String) -> Step {
+        let complete = |buf: &str| buf.find('\n').map(|i| i + 1).or(flush.then_some(buf.len()));
+        if self.table.is_empty() {
+            let mut lines = self.buf.split_inclusive('\n');
+            let (first, second) = (lines.next(), lines.next());
+            let second_ready = second.is_some_and(|l| l.ends_with('\n') || flush);
+            if !second_ready && !flush {
+                return Step::Wait;
+            }
+            let (Some(first), Some(second)) = (first, second) else {
+                return Step::Text;
+            };
+            if !table::is_header(first, second) {
+                return Step::Text;
+            }
+            let both = first.len() + second.len();
+            self.table
+                .extend(self.buf[..both].lines().map(str::to_owned));
+            self.buf.drain(..both);
+            return Step::Again;
+        }
+        if !self.buf.starts_with('|') {
+            self.show_table(out);
+            return Step::Again;
+        }
+        let Some(end) = complete(&self.buf) else {
+            return Step::Wait;
+        };
+        let line: String = self.buf.drain(..end).collect();
+        self.table.push(line.trim_end().to_owned());
+        Step::Again
+    }
+
+    /// Draw the collected table and return to the start of an indented line.
+    fn show_table(&mut self, out: &mut String) {
+        let lines = table::render(&std::mem::take(&mut self.table), self.width - INDENT.len());
+        out.push_str(&lines.join(&format!("\n{INDENT}")));
+        out.push('\n');
+        out.push_str(INDENT);
+        self.col = INDENT.len();
+        self.line_start = true;
+    }
+
+    /// Show the collected diagram as an image, reserving the rows it covers.
+    fn show_diagram(&mut self, out: &mut String) {
+        let Some(block) = self.diagram.take() else {
+            return;
+        };
+        out.push_str(&block.show(self.width - INDENT.len()));
+        out.push_str(INDENT);
+        self.col = INDENT.len();
+        self.line_start = true;
     }
 
     /// Append plain text, moving a word that would cross `width` to a new indented line.
@@ -199,6 +306,16 @@ impl Markdown {
             self.col += ui::display_width(piece);
         }
     }
+}
+
+/// What a table check at the start of a line decided.
+enum Step {
+    /// More text is needed to decide.
+    Wait,
+    /// State changed; look at the line again.
+    Again,
+    /// Not a table: handle the line as text.
+    Text,
 }
 
 #[cfg(test)]
@@ -245,6 +362,109 @@ mod tests {
         let plain: String = out.replace(RESET, "");
         let lines: Vec<&str> = plain.lines().map(str::trim_end).collect();
         assert_eq!(lines, ["  one two three four", "  five six seven"]);
+    }
+
+    fn strip(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() || c == '\\' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    const TABLE: &str = "Intro\n\n| PF | CTC |\n|---|---:|\n| Min | ~55 L |\n| **Full** | ~63 L |\n\nAfter the table.\n";
+
+    #[test]
+    fn a_table_is_drawn_once_whatever_the_chunking() {
+        let whole = render(&[TABLE]);
+        let bytes: Vec<String> = TABLE.chars().map(String::from).collect();
+        let chunks: Vec<&str> = bytes.iter().map(String::as_str).collect();
+        assert_eq!(whole, render(&chunks));
+        let plain = strip(&whole);
+        assert!(plain.contains("┌"), "{plain}");
+        assert!(plain.contains("│ Min  │ ~55 L │"), "{plain}");
+        assert!(!plain.contains("|---|"));
+        // Text before and after the table stays in order, each line indented.
+        let intro = plain.find("Intro").unwrap();
+        let top = plain.find('┌').unwrap();
+        let after = plain.find("After the table.").unwrap();
+        assert!(intro < top && top < after);
+        assert!(plain.contains("\n  After the table."), "{plain}");
+    }
+
+    #[test]
+    fn a_table_at_the_end_of_the_text_is_drawn_when_it_finishes() {
+        let out = strip(&render(&["| a | b |\n|---|---|\n| 1 | 2 |"]));
+        assert!(out.contains("│ 1 │ 2 │"), "{out}");
+    }
+
+    #[test]
+    fn a_pipe_line_that_is_not_a_table_stays_text() {
+        let out = strip(&render(&["| not a table\nnext line\n"]));
+        assert!(out.contains("| not a table"), "{out}");
+        assert!(out.contains("next line"));
+        assert!(!out.contains('┌'));
+    }
+
+    #[test]
+    fn tables_inside_code_fences_are_left_alone() {
+        let out = strip(&render(&["```\n| a |\n|---|\n| 1 |\n```\n"]));
+        assert!(out.contains("|---|"), "{out}");
+        assert!(!out.contains('┌'));
+    }
+
+    fn graphics_render(graphics: &str, chunks: &[&str]) -> String {
+        let mut md = Markdown {
+            color: true,
+            graphics: diagram::Graphics::parse(graphics),
+            ..Markdown::new()
+        };
+        let mut out: String = chunks.iter().map(|c| md.feed(c)).collect();
+        out.push_str(&md.finish());
+        out
+    }
+
+    #[test]
+    fn a_listed_diagram_becomes_an_image_sequence_without_its_source() {
+        let src = "```mermaid\nflowchart LR\n  a --> b\n```\nafter\n";
+        let whole = graphics_render("svg,mermaid", &[src]);
+        let split = graphics_render(
+            "svg,mermaid",
+            &[
+                "``",
+                "`merm",
+                "aid\nflow",
+                "chart LR\n  a -",
+                "-> b\n``",
+                "`\nafter\n",
+            ],
+        );
+        assert_eq!(whole, split);
+        assert!(whole.contains("\x1b]7770;kind=svg,"), "{whole:?}");
+        assert!(!whole.contains("flowchart"), "source is only inside base64");
+        assert!(whole.ends_with("  after\n  "), "{whole:?}");
+    }
+
+    #[test]
+    fn an_unlisted_diagram_prints_as_a_code_block() {
+        let out = graphics_render("svg", &["```mermaid\nflowchart LR\n```\n"]);
+        assert!(!out.contains("7770"));
+        assert!(strip(&out).contains("flowchart LR"));
+    }
+
+    #[test]
+    fn an_unclosed_diagram_is_shown_when_the_text_ends() {
+        let out = graphics_render("svg", &["```svg\n<svg viewBox=\"0 0 10 10\"></svg>\n"]);
+        assert!(out.contains("\x1b]7770;kind=svg,"), "{out:?}");
     }
 
     #[test]

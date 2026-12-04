@@ -1,5 +1,6 @@
 mod agent;
 mod connect;
+mod diagram;
 mod interrupt;
 mod llm;
 mod models;
@@ -7,6 +8,7 @@ mod providers;
 mod render;
 mod repl;
 mod session;
+mod table;
 mod term;
 mod tools;
 
@@ -38,7 +40,8 @@ call memory_search when earlier decisions or context would help, and web_search 
 
 Tool results arrive after you call the tool. When you call a tool, do not answer, guess, or say what it returned in that same message; \
 call it, then answer from its result. Only say a search or command failed or came back empty if its result says so. \
-Prices, rates, returns and anything dated are current facts: search for them rather than answer from memory.
+Before relying on a factual claim, consider whether it may have changed or depends on external state; if so, verify it with the appropriate tool. \
+Put tabular data in a markdown table (header row, `|---|` delimiter row); the terminal draws it as a box.
 
 Work like a lazy senior developer: lazy means efficient, not careless. The best code is the code never written. \
 Before writing code, stop at the first rung that holds:
@@ -219,6 +222,9 @@ fn startup_model(registry: &ModelRegistry, pattern: Option<&str>) -> Result<Mode
 /// Base prompt plus the latest sessions recorded in this folder, so the model starts with context.
 fn system_prompt(conn: &Connection, cwd: &Path) -> Result<String> {
     let mut prompt = format!("{BASE_PROMPT}\n\nWorking directory: {}\n", cwd.display());
+    if ui::color() {
+        prompt.push_str(&diagram::Graphics::from_env().hint());
+    }
     let records = store::load_folder(conn, &cwd.to_string_lossy())?;
     let recent = search::search(&records, "", 5);
     if !recent.is_empty() {
