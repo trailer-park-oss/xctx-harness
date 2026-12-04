@@ -1,11 +1,11 @@
 //! Fenced `svg` and `mermaid` blocks as inline images.
 //!
 //! xctx draws them: when `XCTX_GRAPHICS` lists a kind, the block's source is sent as a private
-//! OSC 7770 sequence and the rows the image covers are reserved with newlines. Any other
+//! OSC 7771 sequence and the rows the image covers are reserved with newlines. Any other
 //! terminal never sees the sequence; the block prints as an ordinary code block.
 //!
 //! ```text
-//! ESC ] 7770 ; kind=svg,cols=C,rows=R,more=M ; <base64 of the source> ESC \
+//! ESC ] 7771 ; kind=svg,cols=C,rows=R,more=M ; <base64 of the source> ESC \
 //! ```
 //!
 //! `cols` and `rows` are the box, in cells, the image fits into (top-left aligned). A long
@@ -157,7 +157,7 @@ fn terminal_rows() -> usize {
     crossterm::terminal::size().map_or(40, |(_, rows)| rows as usize)
 }
 
-/// The OSC 7770 chunks for one image.
+/// The OSC 7771 chunks for one image.
 fn sequence(kind: Kind, source: &str, cols: usize, rows: usize) -> String {
     let encoded = STANDARD.encode(source);
     let chunks: Vec<&str> = encoded
@@ -174,7 +174,7 @@ fn sequence(kind: Kind, source: &str, cols: usize, rows: usize) -> String {
         } else {
             format!("more={more}")
         };
-        out.push_str(&format!("\x1b]7770;{params};{chunk}\x1b\\"));
+        out.push_str(&format!("\x1b]7771;{params};{chunk}\x1b\\"));
     }
     out
 }
@@ -267,9 +267,9 @@ mod tests {
         let out = sequence(Kind::Svg, &source, 80, 12);
         let parts: Vec<&str> = out.split("\x1b\\").filter(|p| !p.is_empty()).collect();
         assert!(parts.len() > 1);
-        assert!(parts[0].starts_with("\x1b]7770;kind=svg,cols=80,rows=12,more=1;"));
-        assert!(parts[1].starts_with("\x1b]7770;more=1;"));
-        assert!(parts.last().unwrap().starts_with("\x1b]7770;more=0;"));
+        assert!(parts[0].starts_with("\x1b]7771;kind=svg,cols=80,rows=12,more=1;"));
+        assert!(parts[1].starts_with("\x1b]7771;more=1;"));
+        assert!(parts.last().unwrap().starts_with("\x1b]7771;more=0;"));
         let joined: String = parts
             .iter()
             .map(|p| p.rsplit(';').next().unwrap())
@@ -282,7 +282,7 @@ mod tests {
         let mut block = Block::new(Kind::Mermaid);
         block.source = "flowchart LR\n  a --> b\n".into();
         let out = block.show(60);
-        assert!(out.starts_with("\x1b]7770;kind=svg,cols=60,rows="));
+        assert!(out.starts_with("\x1b]7771;kind=svg,cols=60,rows="));
         let rows = out.rsplit("\x1b\\").next().unwrap();
         assert!(rows.chars().all(|c| c == '\n') && !rows.is_empty());
     }

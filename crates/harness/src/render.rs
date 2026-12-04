@@ -457,7 +457,7 @@ mod tests {
             ],
         );
         assert_eq!(whole, split);
-        assert!(whole.contains("\x1b]7770;kind=svg,"), "{whole:?}");
+        assert!(whole.contains("\x1b]7771;kind=svg,"), "{whole:?}");
         assert!(!whole.contains("flowchart"), "source is only inside base64");
         assert!(whole.ends_with("  after\n  "), "{whole:?}");
     }
@@ -465,14 +465,14 @@ mod tests {
     #[test]
     fn an_unlisted_diagram_prints_as_a_code_block() {
         let out = graphics_render("svg", &["```mermaid\nflowchart LR\n```\n"]);
-        assert!(!out.contains("7770"));
+        assert!(!out.contains("7771"));
         assert!(strip(&out).contains("flowchart LR"));
     }
 
     #[test]
     fn an_unclosed_diagram_is_shown_when_the_text_ends() {
         let out = graphics_render("svg", &["```svg\n<svg viewBox=\"0 0 10 10\"></svg>\n"]);
-        assert!(out.contains("\x1b]7770;kind=svg,"), "{out:?}");
+        assert!(out.contains("\x1b]7771;kind=svg,"), "{out:?}");
     }
 
     #[test]
@@ -490,6 +490,6 @@ mod tests {
         assert!(!out.contains("\x1b["));
         assert!(out.contains("┌"), "{out:?}");
         assert!(!out.contains("|---|"), "{out:?}");
-        assert!(out.contains("\x1b]7770;kind=svg,"), "{out:?}");
+        assert!(out.contains("\x1b]7771;kind=svg,"), "{out:?}");
     }
 }
