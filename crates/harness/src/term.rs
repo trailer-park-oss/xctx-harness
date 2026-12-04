@@ -480,7 +480,7 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
     }
     let input_rows = total / cols + 1;
     buf.push_str("\r\n");
-    buf.push_str(&ui::dim(&ui::fit(hint(state), line_cols)));
+    buf.push_str(&ui::dim(&ui::fit(&hint(state), line_cols)));
 
     let before: String = shown.chars().take(state.cursor).collect();
     let offset = ui::display_width(PROMPT) + ui::display_width(&before);
@@ -492,19 +492,36 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
     state.rows_above_cursor = rows + row;
 }
 
-fn hint(state: &State) -> &'static str {
+fn hint(state: &State) -> String {
     match state.modal {
-        Some(Modal::Pick(_)) => return "  ↑↓ move · ⏎ select · type to filter · esc cancel",
-        Some(Modal::Ask { .. }) => return "  ⏎ answer · esc cancel",
+        Some(Modal::Pick(_)) => return "  ↑↓ move · ⏎ select · type to filter · esc cancel".into(),
+        Some(Modal::Ask { .. }) => return "  ⏎ answer · esc cancel".into(),
         None => {}
     }
     if state.busy.is_some() {
-        "  ⏎ steer this turn · tab queue for after · esc interrupt"
+        "  ⏎ steer this turn · tab queue for after · esc interrupt".into()
     } else if state.quit_armed {
-        "  press ctrl-c again to quit"
+        "  press ctrl-c again to quit".into()
+    } else if let Some(matches) = command_matches(state) {
+        format!("  {}  · tab complete", matches.join("  "))
     } else {
-        "  ⏎ send · ↑ history · tab complete · ctrl-j newline · ctrl-d quit"
+        "  ⏎ send · ↑ history · tab complete · ctrl-j newline · ctrl-d quit".into()
     }
+}
+
+/// The commands the typed `/word` could still become, shown as the user types.
+fn command_matches(state: &State) -> Option<Vec<&'static str>> {
+    let typed: String = state.input.iter().collect();
+    if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
+        return None;
+    }
+    let matches: Vec<&'static str> = state
+        .commands
+        .iter()
+        .copied()
+        .filter(|c| c.starts_with(&typed))
+        .collect();
+    (!matches.is_empty()).then_some(matches)
 }
 
 fn flat(text: &str) -> String {
@@ -820,5 +837,26 @@ mod tests {
         assert_eq!(state.input.iter().collect::<String>(), "/clear ");
         complete(&mut state, "/e");
         assert_eq!(state.input.iter().collect::<String>(), "/ex");
+    }
+
+    #[test]
+    fn typing_a_slash_lists_the_matching_commands() {
+        let mut state = State {
+            commands: vec!["/help", "/login", "/key", "/model"],
+            ..State::default()
+        };
+        state.input = "/".chars().collect();
+        assert_eq!(
+            command_matches(&state).unwrap(),
+            ["/help", "/login", "/key", "/model"]
+        );
+        state.input = "/l".chars().collect();
+        assert_eq!(command_matches(&state).unwrap(), ["/login"]);
+        state.input = "/x".chars().collect();
+        assert!(command_matches(&state).is_none());
+        state.input = "/key sk".chars().collect();
+        assert!(command_matches(&state).is_none());
+        state.input = "fix /key".chars().collect();
+        assert!(command_matches(&state).is_none());
     }
 }

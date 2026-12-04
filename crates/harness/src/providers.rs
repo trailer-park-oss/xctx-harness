@@ -1,7 +1,7 @@
 //! Catalog, logins, and credentials come from pi-ai. Nothing here names a provider.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use crate::term;
 use anyhow::{Context as _, Result};
@@ -20,8 +20,15 @@ use pi_ai::{Model, ModelRegistry};
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 
-pub fn runtime() -> Result<Runtime> {
-    Ok(Builder::new_multi_thread().enable_all().build()?)
+/// One runtime for the process: pooled HTTP connections outlive each call.
+pub fn runtime() -> &'static Runtime {
+    static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
+        Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime starts")
+    });
+    &RUNTIME
 }
 
 pub fn registry() -> ModelRegistry {
@@ -55,9 +62,9 @@ pub fn resolver(registry: &ModelRegistry) -> AuthResolver {
 pub fn login(provider: &str, cancel: CancellationToken) -> Result<()> {
     let oauth = builtin_oauth(provider)
         .with_context(|| format!("no login flow for provider `{provider}`"))?;
-    let runtime = runtime()?;
+    let runtime = runtime();
     let credential = runtime.block_on(oauth.login(&Prompter, &LoginOptions::default(), cancel))?;
-    save(&runtime, provider, Credential::OAuth(credential))
+    save(runtime, provider, Credential::OAuth(credential))
 }
 
 /// Save an API key for `provider` in `auth.json`.
@@ -66,7 +73,7 @@ pub fn save_key(provider: &str, key: &str) -> Result<()> {
         key: Some(key.to_owned()),
         env: None,
     });
-    save(&runtime()?, provider, credential)
+    save(runtime(), provider, credential)
 }
 
 fn save(runtime: &Runtime, provider: &str, credential: Credential) -> Result<()> {
@@ -78,14 +85,12 @@ fn save(runtime: &Runtime, provider: &str, credential: Credential) -> Result<()>
 
 /// The `providers` that have a saved credential or an API key in the environment.
 pub fn connected<'a>(providers: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
-    let (Ok(runtime), store) = (runtime(), credentials()) else {
-        return HashSet::new();
-    };
+    let store = credentials();
     providers
         .into_iter()
         .filter(|id| {
             pi_ai::get_env_api_key(id).is_some()
-                || matches!(runtime.block_on(store.read(id)), Ok(Some(_)))
+                || matches!(runtime().block_on(store.read(id)), Ok(Some(_)))
         })
         .map(str::to_owned)
         .collect()

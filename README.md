@@ -101,6 +101,7 @@ The model can use:
 - `read_file`, `write_file`, `edit_file` for files in the working directory
 - `bash` for shell commands
 - `memory_search` for past sessions
+- `web_search` for current docs and the web
 
 Tools never ask for approval: writes, edits and commands run immediately in the working directory. Use it in a repository you can reset. `bash` runs with stdin closed, in its own process group, so an interrupt kills everything it started.
 

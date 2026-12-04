@@ -19,19 +19,19 @@ pub struct Reply {
 }
 
 pub struct Llm {
-    runtime: Runtime,
+    runtime: &'static Runtime,
     resolver: AuthResolver,
     model: Model,
 }
 
 impl Llm {
     /// Credentials are looked up per request, so a session can start before signing in.
-    pub fn new(model: Model, resolver: AuthResolver) -> Result<Self> {
-        Ok(Self {
-            runtime: providers::runtime()?,
+    pub fn new(model: Model, resolver: AuthResolver) -> Self {
+        Self {
+            runtime: providers::runtime(),
             resolver,
             model,
-        })
+        }
     }
 
     /// Err with a sign-in hint when the model's provider has no credentials.

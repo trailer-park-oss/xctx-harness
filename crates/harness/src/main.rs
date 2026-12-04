@@ -32,7 +32,7 @@ use std::{
 const BASE_PROMPT: &str = "You are a coding agent running in the user's terminal. \
 Use the tools to inspect and change files in the working directory. Be concise. \
 You have a local memory of the user's past coding sessions (Cursor, Claude, Codex, Copilot and this harness): \
-call memory_search when earlier decisions or context would help.
+call memory_search when earlier decisions or context would help, and web_search when you need current external docs or facts.
 
 Work like a lazy senior developer: lazy means efficient, not careless. The best code is the code never written. \
 Before writing code, stop at the first rung that holds:
@@ -127,7 +127,7 @@ fn run() -> Result<()> {
     }
     let registry = providers::registry();
     let model = providers::select_model(&registry, &cli.model)?;
-    let llm = Llm::new(model, providers::resolver(&registry))?;
+    let llm = Llm::new(model, providers::resolver(&registry));
 
     let interactive = prompt.is_empty();
     if interactive && !std::io::stdout().is_terminal() {

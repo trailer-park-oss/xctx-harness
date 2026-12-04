@@ -19,6 +19,8 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const MAX_OUTPUT_BYTES: usize = 30_000;
+const SEARCH_URL: &str = "https://mcp.exa.ai/mcp";
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What a tool needs besides its arguments.
 pub struct Ctx<'a> {
@@ -82,6 +84,15 @@ pub const TOOLS: &[Tool] = &[
         args: &[("query", "string?"), ("limit", "integer")],
         shown: "query",
         run: memory_search,
+    },
+    Tool {
+        name: "web_search",
+        label: "Search",
+        description: "Search the public web for current documentation, APIs, errors, or facts. \
+                      `limit` defaults to 5, max 10.",
+        args: &[("query", "string"), ("limit", "integer")],
+        shown: "query",
+        run: web_search,
     },
 ];
 
@@ -171,6 +182,130 @@ fn memory_search(ctx: &Ctx, input: &Value) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
+/// ponytail: calls Exa's public MCP endpoint directly over `pi_ai`'s shared HTTP pool
+/// (zero config; honors `EXA_API_KEY` when set). Move behind general MCP support (H-10)
+/// or a configurable search provider if more backends are needed.
+fn web_search(ctx: &Ctx, input: &Value) -> Result<String> {
+    let query = arg(input, "query")?.trim();
+    ensure!(!query.is_empty(), "`query` must not be empty");
+    let limit = input["limit"].as_u64().unwrap_or(5).clamp(1, 10);
+    let api_key = std::env::var("EXA_API_KEY").ok();
+    search_at(SEARCH_URL, query, limit, api_key.as_deref(), ctx.cancel)
+}
+
+fn search_at(
+    url: &str,
+    query: &str,
+    limit: u64,
+    api_key: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "web_search_exa",
+            "arguments": {
+                "query": query,
+                "objective": query,
+                "numResults": limit,
+            },
+        },
+    });
+    let mut request = pi_ai::http_client()
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .timeout(SEARCH_TIMEOUT)
+        .json(&payload);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        request = request.header("x-api-key", key);
+    }
+    let raw = crate::providers::runtime().block_on(async {
+        let fetch = async {
+            let response = request.send().await.context("web search request failed")?;
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .context("reading web search response")?;
+            if !status.is_success() {
+                let detail = body.lines().next().unwrap_or("").trim();
+                if detail.is_empty() {
+                    bail!("web search HTTP {status}");
+                }
+                bail!("web search HTTP {status}: {detail}");
+            }
+            Ok::<_, anyhow::Error>(body)
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => bail!("interrupted by user"),
+            res = fetch => res,
+        }
+    })?;
+    parse_search_response(&raw)
+}
+
+fn parse_search_response(raw: &str) -> Result<String> {
+    let msg = parse_mcp_json(raw)?;
+    if let Some(error) = msg.get("error") {
+        let detail = error["message"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| error.to_string());
+        bail!("web search error: {detail}");
+    }
+    let result = &msg["result"];
+    let text: String = result["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if result["isError"].as_bool() == Some(true) {
+        bail!(
+            "{}",
+            if text.is_empty() {
+                "web search failed"
+            } else {
+                &text
+            }
+        );
+    }
+    if text.is_empty() {
+        return Ok("no results".into());
+    }
+    Ok(truncate(text))
+}
+
+fn parse_mcp_json(raw: &str) -> Result<Value> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed).context("invalid JSON in web search response");
+    }
+    let mut data = String::new();
+    for line in raw.lines().chain([""]) {
+        if let Some(rest) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+        } else if line.trim().is_empty() && !data.is_empty() {
+            let chunk = std::mem::take(&mut data);
+            let msg: Value =
+                serde_json::from_str(&chunk).context("invalid SSE JSON in web search response")?;
+            if msg.get("result").is_some() || msg.get("error").is_some() {
+                return Ok(msg);
+            }
+        }
+    }
+    bail!("empty web search response")
+}
+
 /// Runs `command` in its own process group, so cancelling kills everything it started.
 /// Stdin is closed: the prompt owns the keyboard.
 fn bash(command: &str, cancel: &CancellationToken) -> Result<String> {
@@ -226,7 +361,13 @@ fn truncate(mut text: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::definitions;
+    use super::{CancellationToken, Connection, Ctx, definitions, run, search_at};
+    use serde_json::{Value, json};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn schemas_require_the_string_arguments() {
@@ -243,6 +384,7 @@ mod tests {
             serde_json::json!(["path", "old", "new"])
         );
         assert_eq!(required("memory_search"), serde_json::json!([]));
+        assert_eq!(required("web_search"), serde_json::json!(["query"]));
         let memory = defs.iter().find(|d| d["name"] == "memory_search").unwrap();
         assert_eq!(
             memory["input_schema"]["properties"]["query"]["type"],
@@ -252,5 +394,138 @@ mod tests {
             memory["input_schema"]["properties"]["limit"]["type"],
             "integer"
         );
+        let web = defs.iter().find(|d| d["name"] == "web_search").unwrap();
+        assert_eq!(
+            web["input_schema"]["properties"]["limit"]["type"],
+            "integer"
+        );
+    }
+
+    fn serve_once(
+        status: &str,
+        content_type: &str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let status = status.to_owned();
+        let content_type = content_type.to_owned();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut read = 0;
+            loop {
+                let n = stream.read(&mut buf[read..]).unwrap();
+                if n == 0 {
+                    break;
+                }
+                read += n;
+                let req = String::from_utf8_lossy(&buf[..read]);
+                if let Some((head, rest)) = req.split_once("\r\n\r\n") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if rest.len() >= len {
+                        break;
+                    }
+                }
+            }
+            let received = String::from_utf8_lossy(&buf[..read]).into_owned();
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            received
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn web_search_parses_sse_and_sends_request_fields() {
+        let sse = concat!(
+            "event: message\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\n",
+            "event: message\r\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[",
+            "{\"type\":\"text\",\"text\":\"Title: First\\nURL: https://example.com/1\"},",
+            "{\"type\":\"text\",\"text\":\"Title: Second\\nURL: https://example.com/2\"}",
+            "]}}\r\n\r\n",
+        );
+        let (url, req_handle) = serve_once("200 OK", "text/event-stream", sse);
+        let cancel = CancellationToken::new();
+        let out = search_at(&url, "rust tokio", 3, Some("exa-secret"), &cancel).unwrap();
+        assert_eq!(
+            out,
+            "Title: First\nURL: https://example.com/1\n\nTitle: Second\nURL: https://example.com/2"
+        );
+
+        let raw_req = req_handle.join().unwrap();
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("x-api-key: exa-secret")
+        );
+        let (_, json_body) = raw_req.split_once("\r\n\r\n").unwrap();
+        let sent: Value = serde_json::from_str(json_body).unwrap();
+        assert_eq!(sent["params"]["name"], "web_search_exa");
+        assert_eq!(
+            sent["params"]["arguments"],
+            json!({ "query": "rust tokio", "objective": "rust tokio", "numResults": 3 })
+        );
+    }
+
+    #[test]
+    fn web_search_surfaces_tool_and_http_errors() {
+        let tool_err = r#"{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"rate limit exceeded"}]}}"#;
+        let (url, _) = serve_once("200 OK", "application/json", tool_err);
+        let err = search_at(&url, "q", 5, None, &CancellationToken::new()).unwrap_err();
+        assert!(err.to_string().contains("rate limit exceeded"));
+
+        let (url, _) = serve_once("429 Too Many Requests", "text/plain", "slow down");
+        let err = search_at(&url, "q", 5, None, &CancellationToken::new()).unwrap_err();
+        assert!(err.to_string().contains("429"));
+        assert!(err.to_string().contains("slow down"));
+
+        let empty = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#;
+        let (url, _) = serve_once("200 OK", "application/json", empty);
+        assert_eq!(
+            search_at(&url, "q", 5, None, &CancellationToken::new()).unwrap(),
+            "no results"
+        );
+
+        let conn = Connection::open_in_memory().unwrap();
+        let cancel = CancellationToken::new();
+        let ctx = Ctx {
+            conn: &conn,
+            cancel: &cancel,
+        };
+        let err = run(&ctx, "web_search", &json!({ "query": "   " })).unwrap_err();
+        assert!(err.to_string().contains("`query` must not be empty"));
+    }
+
+    #[test]
+    fn web_search_aborts_immediately_on_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            cancel_clone.cancel();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let started = Instant::now();
+        let err = search_at(&url, "hang", 5, None, &cancel).unwrap_err();
+        assert!(err.to_string().contains("interrupted"));
+        assert!(started.elapsed() < Duration::from_millis(400));
+        let _ = server.join();
     }
 }
