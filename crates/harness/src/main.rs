@@ -2,6 +2,7 @@ mod agent;
 mod connect;
 mod interrupt;
 mod llm;
+mod models;
 mod providers;
 mod render;
 mod repl;
@@ -22,6 +23,7 @@ use hypo_core::{
     ui,
 };
 use llm::Llm;
+use pi_ai::{Model, ModelRegistry};
 use session::SessionLog;
 use std::{
     fmt::Write,
@@ -80,6 +82,12 @@ struct Cli {
 enum Command {
     /// Sign in to a provider account, for example `cursor` or `anthropic`.
     Login { provider: String },
+    /// Show the model a new session starts on: its price, context size and sign-in state.
+    Status {
+        /// Show this model instead: `provider/id`, an id, or a substring of either.
+        #[arg(long, env = "HARNESS_MODEL")]
+        model: Option<String>,
+    },
     /// Print a shell completion script, for example `harness completions zsh`.
     Completions { shell: Shell },
 }
@@ -97,6 +105,16 @@ fn run() -> Result<()> {
         Some(Command::Login { provider }) => {
             providers::login(&provider, tokio_util::sync::CancellationToken::new())?;
             eprintln!("{}", ui::success(&format!("Signed in to {provider}")));
+            return Ok(());
+        }
+        Some(Command::Status { model }) => {
+            let registry = providers::registry();
+            let model = startup_model(&registry, model.as_deref())?;
+            let connected =
+                providers::connected([model.provider.as_str()]).contains(&model.provider);
+            for line in models::view(&model, connected, None) {
+                println!("{line}");
+            }
             return Ok(());
         }
         Some(Command::Completions { shell }) => {
@@ -127,16 +145,10 @@ fn run() -> Result<()> {
         }
     }
     let registry = providers::registry();
-    let model = match cli.model.as_deref() {
-        Some(pattern) => providers::select_model(&registry, pattern)?,
-        None => match providers::last_model()
-            .and_then(|name| providers::select_model(&registry, &name).ok())
-        {
-            Some(model) => model,
-            None => providers::select_model(&registry, DEFAULT_MODEL)?,
-        },
-    };
-    let llm = Llm::new(model, providers::resolver(&registry));
+    let llm = Llm::new(
+        startup_model(&registry, cli.model.as_deref())?,
+        providers::resolver(&registry),
+    );
 
     let interactive = prompt.is_empty();
     if interactive && !std::io::stdout().is_terminal() {
@@ -187,6 +199,17 @@ fn run() -> Result<()> {
         );
     }
     repl::run(&mut agent, &registry)
+}
+
+/// The model `--model` or `HARNESS_MODEL` names, else the one last switched to, else the default.
+fn startup_model(registry: &ModelRegistry, pattern: Option<&str>) -> Result<Model> {
+    if let Some(pattern) = pattern {
+        return providers::select_model(registry, pattern);
+    }
+    match providers::last_model().and_then(|name| providers::select_model(registry, &name).ok()) {
+        Some(model) => Ok(model),
+        None => providers::select_model(registry, DEFAULT_MODEL),
+    }
 }
 
 /// Base prompt plus the latest sessions recorded in this folder, so the model starts with context.

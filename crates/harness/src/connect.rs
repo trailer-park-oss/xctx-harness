@@ -1,7 +1,7 @@
 //! Signing in from the chat: `/login` (browser or device login), `/key` (API key), and
 //! `/model`. Each opens a picker for anything missing, then switches to a model that can run.
 
-use crate::{agent::Agent, interrupt, llm::Llm, providers, term};
+use crate::{agent::Agent, interrupt, llm::Llm, models, providers, term};
 use anyhow::Result;
 use hypo_core::ui;
 use pi_ai::ModelRegistry;
@@ -61,19 +61,17 @@ pub fn key(agent: &mut Agent, registry: &ModelRegistry, arg: &str) -> Result<()>
 /// `/model [name]`: switch directly, or pick from the models of every connected provider.
 pub fn model(agent: &mut Agent, registry: &ModelRegistry, arg: &str) -> Result<()> {
     let model = if arg.is_empty() {
+        // The whole catalog, connected providers first; picking one that is not signed in
+        // switches to it and says so.
         let connected = providers::connected(registry.providers().iter().map(String::as_str));
         let current = agent.llm.name();
-        let choices: Vec<term::Choice> = registry
-            .models()
+        let mut all = registry.models();
+        all.sort_by_key(|model| !connected.contains(&model.provider));
+        let choices: Vec<term::Choice> = all
             .into_iter()
-            .filter(|model| connected.contains(&model.provider))
             .map(|model| {
                 let id = format!("{}/{}", model.provider, model.id);
-                let note = if id == current {
-                    format!("{} · current", model.name)
-                } else {
-                    model.name.clone()
-                };
+                let note = models::note(model, connected.contains(&model.provider), id == current);
                 term::Choice {
                     label: id.clone(),
                     id,
@@ -81,15 +79,13 @@ pub fn model(agent: &mut Agent, registry: &ModelRegistry, arg: &str) -> Result<(
                 }
             })
             .collect();
-        if choices.is_empty() {
-            say(&format!(
-                "  {}",
-                ui::yellow("No provider is connected yet. Use /login or /key first.")
-            ));
-            return Ok(());
-        }
         let initial = choices.iter().position(|c| c.id == current).unwrap_or(0);
-        let Some(id) = term::select("Model", choices, initial, "") else {
+        let Some(id) = term::select(
+            "Model · context · $ per M tokens in/out",
+            choices,
+            initial,
+            "",
+        ) else {
             return Ok(());
         };
         providers::select_model(registry, &id)?

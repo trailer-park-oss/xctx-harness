@@ -33,7 +33,8 @@ The harness starts without credentials; sign in from the chat. `/login`, `/key` 
 
 - `/login` picks a provider with an account login (Cursor, Anthropic, GitHub Copilot, ChatGPT, …). The browser opens on the sign-in page and the prompt shows `Waiting for … sign-in`; Esc cancels. `/login cursor` skips the picker, and `/login cur` opens it filtered.
 - `/key` picks a provider that takes an API key, then asks for the key: it is masked as `••••••••` and never saved to the prompt history. `/key anthropic sk-…` does it in one line, with the key hidden in the echo.
-- `/model` picks from the models of every connected provider, starting at the current one. `/model <name>` switches directly.
+- `/model` lists the whole catalog, connected providers first and marked `✓`, each with its context size and price in dollars per million input/output tokens. Type to filter. `/model <name>` switches directly; a model whose provider is not signed in still switches, and says so.
+- `/status` shows the current model (context, input types, price) and what the session has used: model calls, tokens and cost. Outside a session, `harness status` shows the model a new session starts on (`harness status --model gpt-5` for another one).
 - Connected providers are listed first and marked `✓ connected`. If the current model can't run after signing in, the harness switches to that provider's default model (for example `cursor/claude-opus-5`).
 
 Credentials are saved in `auth.json` in the data directory. Expired Cursor tokens refresh on their own. Environment variables still work (`export ANTHROPIC_API_KEY=...`), and `harness login cursor` signs in without opening a session.
@@ -72,7 +73,9 @@ Output scrolls above the prompt; the prompt stays at the bottom and keeps taking
 | `Ctrl-C` | Clear the line; twice on an empty line quits |
 | `Ctrl-D` | Quit |
 
-Commands: `/help`, `/login`, `/key`, `/model`, `/clear` (forget the conversation), `/exit`.
+Commands: `/help`, `/login`, `/key`, `/model`, `/status`, `/clear` (forget the conversation), `/exit`. Typing `/` lists the commands that match.
+
+After each turn a footer shows the time, tokens used and the cost (`─ 4.2s · 12.4k in · 340 out · $0.0123`). The cost is what the provider reports, or the catalog price times the tokens; models with no listed price show tokens only.
 
 Each tool call is one line (`● Bash  cargo test`). Edits show the changed lines in red and green, commands show their exit code and last lines of output, and replies render headings, bold, code and bullets as they stream.
 

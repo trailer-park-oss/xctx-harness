@@ -1,7 +1,9 @@
 //! The agent loop: call the model, run the tools it asks for, repeat until it answers.
 //! Messages the user sends mid-turn (steering) join the conversation at the next step.
 
-use crate::{interrupt, llm::Llm, render::Markdown, session::SessionLog, term, tools};
+use crate::{
+    interrupt, llm::Llm, models::Spent, render::Markdown, session::SessionLog, term, tools,
+};
 use anyhow::{Result, bail};
 use hypo_core::{store::Connection, ui};
 use serde_json::{Value, json};
@@ -17,6 +19,8 @@ const PREVIEW_LINES: usize = 8;
 pub struct Agent {
     pub log: SessionLog,
     pub llm: Llm,
+    /// Tokens and dollars used this session, across `/clear` and model switches.
+    pub spent: Spent,
     system: String,
     tools: Vec<Value>,
     messages: Vec<Value>,
@@ -28,6 +32,7 @@ impl Agent {
         Self {
             log,
             llm,
+            spent: Spent::default(),
             system,
             tools: tools::definitions(),
             messages: Vec::new(),
@@ -45,6 +50,7 @@ impl Agent {
     pub fn turn(&mut self, user: &str) -> Result<bool> {
         let start = self.messages.len();
         let started = Instant::now();
+        let before = self.spent;
         let cancel = interrupt::begin();
         let completed = self.run_turn(user, &cancel);
         interrupt::end();
@@ -57,7 +63,8 @@ impl Agent {
         }
         if completed.is_ok() {
             let secs = started.elapsed().as_secs_f64();
-            term::note(&format!("  {}\n", ui::dim(&format!("─ {secs:.1}s"))));
+            let used = self.spent.since(&before).summary();
+            term::note(&format!("  {}\n", ui::dim(&format!("─ {secs:.1}s{used}"))));
         }
         completed
     }
@@ -91,6 +98,7 @@ impl Agent {
                 Err(_) if cancel.is_cancelled() => return Ok(false),
                 Err(error) => return Err(error),
             };
+            self.spent.add(&reply.usage);
             self.log.append("assistant", &streamed_text);
 
             let calls: Vec<Value> = reply

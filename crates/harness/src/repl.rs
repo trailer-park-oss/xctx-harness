@@ -3,7 +3,7 @@
 
 use crate::{
     agent::Agent,
-    connect,
+    connect, models, providers,
     term::{self, Submit},
 };
 use anyhow::Result;
@@ -44,6 +44,11 @@ const COMMANDS: &[Command] = &[
         name: "/model",
         about: "pick a model, or `/model <name>` to switch",
         run: |s, arg| connect::model(s.agent, s.registry, arg).map(|()| true),
+    },
+    Command {
+        name: "/status",
+        about: "show the model, its price, and what this session has used",
+        run: |s, _| status(s.agent),
     },
     Command {
         name: "/clear",
@@ -129,6 +134,16 @@ fn help() -> Result<bool> {
     say("");
     for line in KEYS.lines() {
         say(&format!("  {}", ui::dim(line)));
+    }
+    Ok(true)
+}
+
+/// `/status`: the current model, its price, and the session's usage so far.
+fn status(agent: &Agent) -> Result<bool> {
+    let model = agent.llm.model();
+    let connected = providers::connected([model.provider.as_str()]).contains(&model.provider);
+    for line in models::view(model, connected, Some(&agent.spent)) {
+        say(&line);
     }
     Ok(true)
 }

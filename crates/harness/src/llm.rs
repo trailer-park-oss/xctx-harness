@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug)]
 pub struct Reply {
     pub content: Vec<Value>,
+    pub usage: pi_ai::Usage,
 }
 
 pub struct Llm {
@@ -46,6 +47,10 @@ impl Llm {
 
     pub fn provider(&self) -> &str {
         &self.model.provider
+    }
+
+    pub fn model(&self) -> &Model {
+        &self.model
     }
 
     async fn auth(&self) -> Result<ResolvedAuth> {
@@ -119,7 +124,10 @@ impl Llm {
                 _ => None,
             })
             .collect();
-        Ok(Reply { content })
+        Ok(Reply {
+            content,
+            usage: message.usage,
+        })
     }
 }
 
