@@ -83,6 +83,18 @@ Scope: `hypo-core/src/store.rs`, `hypo-core/src/search.rs`.
 ### H-11 More providers (M)
 - [ ] `Provider` trait in `llm.rs`; OpenAI-compatible implementation (also covers local servers).
 
+## Planned: graph-based session
+
+Why: the model wrote an answer in the same message as its search calls, before any result existed. A flat `messages` list can't record what the model had seen.
+- [ ] Strip preamble text: drop the text of an assistant message that also has tool calls from the history sent back to the model. Test: a mock turn with text plus `tool_use` must not reappear in the next request.
+- [ ] Node graph core: new `graph.rs` with nodes (`user`, `steer`, `assistant`, `tool_call`, `tool_result`, `interrupt`, `summary`) and edges (`follows`, `called_by`, `answers`, `saw`). Build `messages` by walking the active path instead of `messages.push`.
+- [ ] Node log beside the session lines; the `Harness` parser in `hypo-core` keeps reading the old `role`/`text` lines.
+- [ ] Interrupted turns become marked branches, not truncations.
+- [ ] hypomnema indexes tool calls and results, not only chat text.
+- [ ] Later: branching from any node; compaction of a subtree into a `summary` node.
+Open: node log format (new file or extra line kinds); whether indexing covers search hits and file reads.
+Verify: unit tests for path flattening and preamble stripping; one live run of the Zerodha question; `hypo search` on a session written by the new code.
+
 ## Quality and port parity
 
 ### Q-1 Parity check in the repo (S)
