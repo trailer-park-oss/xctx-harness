@@ -63,7 +63,9 @@ impl Agent {
         }
         if completed.is_ok() {
             let secs = started.elapsed().as_secs_f64();
-            let used = self.spent.since(&before).summary();
+            let model = self.llm.model();
+            let priced = model.cost.input > 0.0 || model.cost.output > 0.0;
+            let used = self.spent.since(&before).summary(priced);
             term::note(&format!("  {}\n", ui::dim(&format!("─ {secs:.1}s{used}"))));
         }
         completed

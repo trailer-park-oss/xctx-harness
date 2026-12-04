@@ -75,7 +75,7 @@ Output scrolls above the prompt; the prompt stays at the bottom and keeps taking
 
 Commands: `/help`, `/login`, `/key`, `/model`, `/status`, `/clear` (forget the conversation), `/exit`. Typing `/` lists the commands that match.
 
-After each turn a footer shows the time, tokens used and the cost (`─ 4.2s · 12.4k in · 340 out · $0.0123`). The cost is what the provider reports, or the catalog price times the tokens; models with no listed price show tokens only.
+After each turn a footer shows the time, tokens used and the cost (`─ 4.2s · 12.4k in · 340 out · $0.0123`). The cost is what the provider reports, or the catalog price times the tokens; models with no listed price explicitly show `cost unavailable`.
 
 Markdown tables are sized to their contents, boxed, aligned and wrapped to the terminal width. In xctx, fenced `svg` and `mermaid` blocks render inline; other terminals receive the original code block. Mermaid is converted to SVG locally, without a browser or external service.
 

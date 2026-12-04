@@ -37,13 +37,16 @@ impl Spent {
     }
 
     /// ` · 12.4k in · 340 out · $0.0123`, or nothing when no model call happened.
-    pub fn summary(&self) -> String {
+    /// An unpriced model says that cost is unavailable instead of silently omitting it.
+    pub fn summary(&self, priced: bool) -> String {
         if self.calls == 0 {
             return String::new();
         }
         let mut text = format!(" · {} in · {} out", short(self.input), short(self.output));
         if self.cost > 0.0 {
             text.push_str(&format!(" · {}", money(self.cost)));
+        } else if !priced {
+            text.push_str(" · cost unavailable");
         }
         text
     }
@@ -139,6 +142,8 @@ pub fn view(model: &Model, connected: bool, spent: Option<&Spent>) -> Vec<String
         );
         if spent.cost > 0.0 {
             used.push_str(&format!(" · {}", money(spent.cost)));
+        } else if !priced(model) {
+            used.push_str(" · cost unavailable");
         }
         used
     });
@@ -203,10 +208,16 @@ mod tests {
         let mut spent = Spent::default();
         spent.add(&usage(1_000, 100, 0.5));
         let before = spent;
-        assert_eq!(spent.since(&before).summary(), "");
+        assert_eq!(spent.since(&before).summary(true), "");
         spent.add(&usage(2_000, 300, 0.0));
-        assert_eq!(spent.since(&before).summary(), " · 2k in · 300 out");
+        assert_eq!(
+            spent.since(&before).summary(false),
+            " · 2k in · 300 out · cost unavailable"
+        );
         spent.add(&usage(4_000, 50, 0.25));
-        assert_eq!(spent.since(&before).summary(), " · 6k in · 350 out · $0.25");
+        assert_eq!(
+            spent.since(&before).summary(true),
+            " · 6k in · 350 out · $0.25"
+        );
     }
 }
