@@ -135,10 +135,20 @@ impl Agent {
                     conn: &self.conn,
                     cancel,
                 };
+                let tool_started = Instant::now();
                 let outcome = tools::run(&ctx, name, input);
                 if cancel.is_cancelled() {
                     return Ok(false);
                 }
+                let shown = tools::find(name)
+                    .and_then(|tool| input[tool.shown].as_str())
+                    .unwrap_or("");
+                self.log.append_tool(
+                    name,
+                    shown,
+                    tool_started.elapsed().as_millis() as u64,
+                    outcome.is_ok(),
+                );
                 term::note(&summarize(name, &outcome));
                 results.push(json!({
                     "type": "tool_result",

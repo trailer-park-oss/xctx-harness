@@ -29,7 +29,7 @@ Scope: `harness/src/llm.rs`.
 Why: `--yes` is all-or-nothing, and nothing limits what `bash` or file tools can touch.
 Scope: `harness/src/tools.rs`, `harness/src/main.rs`, new `harness/src/policy.rs`.
 - [ ] Replace `--yes` with modes: `ask` (default), `read-only`, `auto`.
-- [ ] `write_file` and `edit_file` limited to the working directory unless approved.
+- [ ] `edit_file` and `bash` writes limited to the working directory unless approved.
 - [ ] Optional allow/deny rules for `bash` commands.
 - [ ] Run `bash` in a sandbox (macOS `sandbox-exec`, or a container) with write access limited to the working directory; documented limits.
 - [ ] Denied actions return a clear error to the model.
@@ -74,7 +74,7 @@ Scope: `hypo-core/src/store.rs`, `hypo-core/src/search.rs`.
 ## P2: capability
 
 ### H-9 Subagents, parallel read-only tools (L)
-- [ ] Run independent `read_file` / `memory_search` calls from one model reply in parallel.
+- [ ] Run independent `bash` / `memory_search` calls from one model reply in parallel.
 - [ ] `task` tool that runs a subagent with its own context and returns a summary.
 
 ### H-10 MCP client (L)

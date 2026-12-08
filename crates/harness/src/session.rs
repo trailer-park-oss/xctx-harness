@@ -38,12 +38,34 @@ impl SessionLog {
         if text.trim().is_empty() {
             return;
         }
-        if let Err(error) = self.write(role, text) {
+        let line = json!({
+            "timestamp": chrono::Local::now().to_rfc3339(),
+            "role": role,
+            "cwd": self.cwd,
+            "text": text,
+        });
+        if let Err(error) = self.write_line(&line) {
             eprintln!("warning: session log: {error}");
         }
     }
 
-    fn write(&mut self, role: &str, text: &str) -> Result<()> {
+    /// Record a tool call and its timing. Ignored by hypomnema search, useful for debugging.
+    pub fn append_tool(&mut self, tool: &str, arg: &str, ms: u64, ok: bool) {
+        let line = json!({
+            "timestamp": chrono::Local::now().to_rfc3339(),
+            "role": "tool",
+            "cwd": self.cwd,
+            "tool": tool,
+            "arg": arg,
+            "ms": ms,
+            "ok": ok,
+        });
+        if let Err(error) = self.write_line(&line) {
+            eprintln!("warning: session log: {error}");
+        }
+    }
+
+    fn write_line(&mut self, line: &serde_json::Value) -> Result<()> {
         if self.file.is_none() {
             fs::create_dir_all(self.path.parent().expect("path has a parent"))?;
             self.file = Some(
@@ -54,12 +76,6 @@ impl SessionLog {
                     .open(&self.path)?,
             );
         }
-        let line = json!({
-            "timestamp": chrono::Local::now().to_rfc3339(),
-            "role": role,
-            "cwd": self.cwd,
-            "text": text,
-        });
         writeln!(self.file.as_mut().expect("opened above"), "{line}")?;
         Ok(())
     }

@@ -12,7 +12,6 @@ use std::{
     fs,
     io::Read,
     os::unix::process::CommandExt,
-    path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
@@ -44,22 +43,6 @@ pub struct Tool {
 
 pub const TOOLS: &[Tool] = &[
     Tool {
-        name: "read_file",
-        label: "Read",
-        description: "Read a text file.",
-        args: &[("path", "string")],
-        shown: "path",
-        run: read_file,
-    },
-    Tool {
-        name: "write_file",
-        label: "Write",
-        description: "Create or overwrite a file with the given content.",
-        args: &[("path", "string"), ("content", "string")],
-        shown: "path",
-        run: write_file,
-    },
-    Tool {
         name: "edit_file",
         label: "Edit",
         description: "Replace one exact, unique occurrence of `old` with `new` in a file.",
@@ -70,7 +53,9 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "bash",
         label: "Bash",
-        description: "Run a shell command in the working directory.",
+        description: "Run a shell command or script in the working directory. This is how you read and write files. \
+                      Prefer one script (for example `python3 -c` or `sh`) for multi-step or parallel work. \
+                      Output is capped at 30 KB, so slice large files instead of printing them whole.",
         args: &[("command", "string")],
         shown: "command",
         run: |ctx, input| bash(arg(input, "command")?, ctx.cancel),
@@ -132,20 +117,6 @@ fn arg<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
     input[key]
         .as_str()
         .with_context(|| format!("missing string argument `{key}`"))
-}
-
-fn read_file(_: &Ctx, input: &Value) -> Result<String> {
-    let bytes = fs::read(arg(input, "path")?)?;
-    Ok(truncate(String::from_utf8_lossy(&bytes).into_owned()))
-}
-
-fn write_file(_: &Ctx, input: &Value) -> Result<String> {
-    let (path, content) = (arg(input, "path")?, arg(input, "content")?);
-    if let Some(parent) = Path::new(path).parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, content)?;
-    Ok(format!("wrote {path}"))
 }
 
 fn edit_file(_: &Ctx, input: &Value) -> Result<String> {
@@ -379,12 +350,21 @@ mod tests {
                 .expect("tool exists");
             def["input_schema"]["required"].clone()
         };
+        assert_eq!(required("bash"), serde_json::json!(["command"]));
         assert_eq!(
             required("edit_file"),
             serde_json::json!(["path", "old", "new"])
         );
         assert_eq!(required("memory_search"), serde_json::json!([]));
         assert_eq!(required("web_search"), serde_json::json!(["query"]));
+        let names: Vec<&str> = defs
+            .iter()
+            .map(|d| d["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["edit_file", "bash", "memory_search", "web_search"]
+        );
         let memory = defs.iter().find(|d| d["name"] == "memory_search").unwrap();
         assert_eq!(
             memory["input_schema"]["properties"]["query"]["type"],
@@ -399,6 +379,49 @@ mod tests {
             web["input_schema"]["properties"]["limit"]["type"],
             "integer"
         );
+    }
+
+    #[test]
+    fn bash_reads_and_writes_files_and_truncates() {
+        let dir = std::env::temp_dir().join(format!("harness-bash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.txt");
+        let quoted = path.to_str().unwrap().replace('\'', r"'\''");
+        let conn = Connection::open_in_memory().unwrap();
+        let cancel = CancellationToken::new();
+        let ctx = Ctx {
+            conn: &conn,
+            cancel: &cancel,
+        };
+
+        let wrote = run(
+            &ctx,
+            "bash",
+            &json!({ "command": format!("printf '%s\\n' 'hello from bash' > '{quoted}'") }),
+        )
+        .unwrap();
+        assert!(wrote.contains("[exit 0]"), "{wrote}");
+
+        let read = run(
+            &ctx,
+            "bash",
+            &json!({ "command": format!("cat '{quoted}'") }),
+        )
+        .unwrap();
+        assert!(read.contains("hello from bash"), "{read}");
+
+        let big = run(
+            &ctx,
+            "bash",
+            &json!({ "command": "python3 -c 'print(\"x\" * 40000)'" }),
+        )
+        .unwrap();
+        assert!(big.contains("[truncated"), "{big}");
+        assert!(big.len() < 40_000, "{}", big.len());
+
+        let missing = run(&ctx, "read_file", &json!({ "path": "x" })).unwrap_err();
+        assert!(missing.to_string().contains("unknown tool"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn serve_once(

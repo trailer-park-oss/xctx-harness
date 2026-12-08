@@ -103,8 +103,8 @@ The system prompt asks the model to make the smallest change that works: check f
 
 The model can use:
 
-- `read_file`, `write_file`, `edit_file` for files in the working directory
-- `bash` for shell commands
+- `bash` for shell commands, including reading and writing files
+- `edit_file` for a unique in-place text replacement
 - `memory_search` for past sessions
 - `web_search` for current docs and the web
 
