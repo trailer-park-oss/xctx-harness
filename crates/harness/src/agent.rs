@@ -684,10 +684,27 @@ fn parse_redirect_target(segment: &str) -> Option<&str> {
 }
 
 fn tool_result(call: &Value, outcome: &Result<String>) -> Value {
+    let text = match outcome {
+        Ok(text) => text.clone(),
+        Err(error) => format!("{error:#}"),
+    };
+    // Screenshots a tool made ride along with its text.
+    let images = tools::take_images();
+    let content = if images.is_empty() {
+        Value::String(text)
+    } else {
+        let mut blocks = vec![json!({ "type": "text", "text": text })];
+        blocks.extend(
+            images
+                .iter()
+                .map(|i| json!({ "type": "image", "data": i.base64, "mime_type": i.mime })),
+        );
+        Value::Array(blocks)
+    };
     json!({
         "type": "tool_result",
         "tool_use_id": call["id"],
-        "content": match outcome { Ok(text) => text.clone(), Err(error) => format!("{error:#}") },
+        "content": content,
         "is_error": outcome.is_err(),
     })
 }
