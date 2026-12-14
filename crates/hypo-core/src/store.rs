@@ -5,7 +5,11 @@ use crate::{expand_home, record::Record};
 use anyhow::{Result, bail};
 pub use rusqlite::Connection;
 use rusqlite::{Row, params};
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
 
 pub fn data_dir() -> PathBuf {
     match std::env::var("HYPOMNEMA_DATA_DIR") {
@@ -18,7 +22,16 @@ pub fn open() -> Result<Connection> {
     let dir = data_dir();
     fs::create_dir_all(&dir)?;
     let path = dir.join("history.sqlite3");
-    let conn = Connection::open(&path)?;
+    let conn = open_at(&path)?;
+    // Transcripts are private; best effort, as in the Python version.
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    Ok(conn)
+}
+
+/// Open (creating if needed) the database at `path`; `":memory:"` works for tests.
+pub fn open_at(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if !(0..=2).contains(&version) {
         bail!("unsupported history database version: {version}");
@@ -50,12 +63,47 @@ pub fn open() -> Result<Connection> {
         )?;
     }
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS activity_day ON activity(day); PRAGMA user_version = 2;",
+        "CREATE INDEX IF NOT EXISTS activity_day ON activity(day);
+         CREATE INDEX IF NOT EXISTS activity_session ON activity(session);
+         PRAGMA user_version = 2;",
     )?;
-    // Transcripts are private; best effort, as in the Python version.
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    create_fts(&conn)?;
     Ok(conn)
+}
+
+/// Full-text index over `activity.text`, kept in sync by triggers so rows
+/// inserted by the Python tool are indexed too. Not part of the shared schema
+/// version: the Python side ignores it.
+fn create_fts(conn: &Connection) -> Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE name = 'activity_fts'",
+        [],
+        |row| row.get(0),
+    )?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS activity_fts USING fts5(
+            text, content='activity', content_rowid='rowid',
+            tokenize='porter unicode61 remove_diacritics 2');
+        CREATE TRIGGER IF NOT EXISTS activity_fts_insert AFTER INSERT ON activity BEGIN
+            INSERT INTO activity_fts(rowid, text) VALUES (new.rowid, new.text);
+        END;
+        CREATE TRIGGER IF NOT EXISTS activity_fts_delete AFTER DELETE ON activity BEGIN
+            INSERT INTO activity_fts(activity_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+        END;
+        CREATE TRIGGER IF NOT EXISTS activity_fts_update AFTER UPDATE OF text ON activity BEGIN
+            INSERT INTO activity_fts(activity_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+            INSERT INTO activity_fts(rowid, text) VALUES (new.rowid, new.text);
+        END;",
+    )?;
+    if !exists {
+        tx.execute(
+            "INSERT INTO activity_fts(activity_fts) VALUES ('rebuild')",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Insert new records; fill in a missing session on existing rows. Returns rows changed.

@@ -53,7 +53,7 @@ impl Spent {
 }
 
 /// `200000` as `200k`, `1000000` as `1M`.
-fn short(tokens: u64) -> String {
+pub(crate) fn short(tokens: u64) -> String {
     let (value, suffix) = match tokens {
         1_000_000.. => (tokens as f64 / 1e6, "M"),
         1_000.. => (tokens as f64 / 1e3, "k"),
@@ -68,7 +68,7 @@ fn rate(dollars: f64) -> String {
 }
 
 /// `$0.0123` below ten cents, where a turn's cost needs the digits; `$1.50` above.
-fn money(dollars: f64) -> String {
+pub(crate) fn money(dollars: f64) -> String {
     if dollars >= 0.1 {
         format!("${dollars:.2}")
     } else {
@@ -84,25 +84,26 @@ fn trim_zeros(number: String) -> String {
         .to_owned()
 }
 
-fn priced(model: &Model) -> bool {
+pub(crate) fn priced(model: &Model) -> bool {
     model.cost.input > 0.0 || model.cost.output > 0.0
 }
 
-/// The picker note for one model: `✓ Claude Opus 5 · 200k · $5/$25`. The prices are
-/// dollars per million input and output tokens.
+/// The picker note for one model: `✓ 200k · $5/$25`. Omits redundant display names
+/// and omits pricing when a provider does not publish token rates.
 pub fn note(model: &Model, connected: bool, current: bool) -> String {
-    let price = if priced(model) {
-        format!("${}/${}", rate(model.cost.input), rate(model.cost.output))
-    } else {
-        "no price listed".to_owned()
-    };
-    format!(
-        "{}{} · {} · {price}{}",
-        if connected { "✓ " } else { "" },
-        model.name,
-        short(model.context_window),
-        if current { " · current" } else { "" },
-    )
+    let mut parts = Vec::with_capacity(3);
+    parts.push(short(model.context_window));
+    if priced(model) {
+        parts.push(format!(
+            "${}/${}",
+            rate(model.cost.input),
+            rate(model.cost.output)
+        ));
+    }
+    if current {
+        parts.push("current".to_owned());
+    }
+    format!("{}{}", if connected { "✓ " } else { "" }, parts.join(" · "),)
 }
 
 /// The lines of `/status` and `harness status`: the model, and the session's usage when

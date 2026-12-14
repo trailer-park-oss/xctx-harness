@@ -7,7 +7,7 @@ use pi_ai::auth::ResolvedAuth;
 use pi_ai::auth::resolve::{AuthOverrides, AuthResolver};
 use pi_ai::{
     AssistantMessage, AssistantMessageEvent, ContentBlock, Context, Message, Model, StopReason,
-    StreamOptions, ThinkingLevel, Tool, ToolCall, ToolResultMessage,
+    StreamOptions, ThinkingLevel, Tool, ToolCall, ToolResultMessage, UserContent, UserMessage,
 };
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -19,10 +19,96 @@ pub struct Reply {
     pub usage: pi_ai::Usage,
 }
 
+pub enum StreamDelta<'a> {
+    Thinking(&'a str),
+    Text(&'a str),
+    /// The call failed transiently and starts over; drop any partial output.
+    Retry,
+}
+
+/// The request did not fit the model's context window.
+#[derive(Debug)]
+pub struct ContextOverflow;
+
+impl std::fmt::Display for ContextOverflow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("context window full — use /compact or /clear")
+    }
+}
+
+impl std::error::Error for ContextOverflow {}
+
+/// Retries after a transient provider error that ended the stream.
+const MAX_RETRIES: u32 = 2;
+
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Overflow,
+    Retry,
+    Done,
+}
+
+/// What to do with a finished stream: map an overflow error, retry a transient error while
+/// attempts remain and the user hasn't cancelled, or hand the message back as is.
+fn classify(
+    message: &AssistantMessage,
+    context_window: u64,
+    attempt: u32,
+    cancelled: bool,
+) -> Outcome {
+    if message.stop_reason == StopReason::Error
+        && pi_ai::is_context_overflow(message, Some(context_window))
+    {
+        Outcome::Overflow
+    } else if attempt < MAX_RETRIES
+        && !cancelled
+        && pi_ai::retry::is_retryable_assistant_error(message)
+    {
+        Outcome::Retry
+    } else {
+        Outcome::Done
+    }
+}
+
+pub const THINKING_LEVELS: &[(ThinkingLevel, &str, &str)] = &[
+    (ThinkingLevel::Off, "off", "disable reasoning"),
+    (
+        ThinkingLevel::Minimal,
+        "minimal",
+        "fastest, lightest reasoning",
+    ),
+    (ThinkingLevel::Low, "low", "quick checks and simple tasks"),
+    (ThinkingLevel::Medium, "medium", "balanced default"),
+    (ThinkingLevel::High, "high", "deep multi-step reasoning"),
+    (ThinkingLevel::Xhigh, "xhigh", "extended reasoning budget"),
+    (ThinkingLevel::Max, "max", "maximum reasoning budget"),
+];
+
+pub fn thinking_name(level: ThinkingLevel) -> &'static str {
+    THINKING_LEVELS
+        .iter()
+        .find(|(l, _, _)| *l == level)
+        .map_or("medium", |(_, name, _)| name)
+}
+
+pub fn parse_thinking(input: &str) -> Option<ThinkingLevel> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "0" => Some(ThinkingLevel::Off),
+        "minimal" | "min" => Some(ThinkingLevel::Minimal),
+        "low" => Some(ThinkingLevel::Low),
+        "medium" | "med" | "default" => Some(ThinkingLevel::Medium),
+        "high" => Some(ThinkingLevel::High),
+        "xhigh" | "extra" => Some(ThinkingLevel::Xhigh),
+        "max" => Some(ThinkingLevel::Max),
+        _ => None,
+    }
+}
+
 pub struct Llm {
     runtime: &'static Runtime,
     resolver: AuthResolver,
     model: Model,
+    thinking: ThinkingLevel,
 }
 
 impl Llm {
@@ -32,7 +118,16 @@ impl Llm {
             runtime: providers::runtime(),
             resolver,
             model,
+            thinking: ThinkingLevel::Medium,
         }
+    }
+
+    pub fn thinking(&self) -> ThinkingLevel {
+        self.thinking
+    }
+
+    pub fn set_thinking(&mut self, level: ThinkingLevel) {
+        self.thinking = level;
     }
 
     /// Err with a sign-in hint when the model's provider has no credentials.
@@ -72,39 +167,73 @@ impl Llm {
         messages: &[Value],
         tools: &[Value],
         cancel: &CancellationToken,
-        mut on_text: impl FnMut(&str) -> Result<()>,
+        mut on_delta: impl FnMut(StreamDelta<'_>) -> Result<()>,
     ) -> Result<Reply> {
         let context = Context {
             system_prompt: Some(system.to_owned()),
             messages: to_messages(messages, &self.model),
             tools: tools.iter().map(to_tool).collect(),
         };
-        let message: Result<AssistantMessage> = self.runtime.block_on(async {
-            let auth = self.auth().await?;
-            let mut model = self.model.clone();
-            if let Some(base_url) = auth.auth.base_url {
-                model.base_url = base_url;
-            }
-            let options = StreamOptions {
-                api_key: auth.auth.api_key,
-                cancel: cancel.clone(),
-                headers: auth.auth.headers,
-                env: auth.env.unwrap_or_default(),
-                reasoning: self.model.reasoning.then_some(ThinkingLevel::Medium),
-                ..StreamOptions::default()
-            };
-            let mut events = pi_ai::stream(&model, &context, options);
-            while let Some(event) = events.next().await {
-                if let AssistantMessageEvent::TextDelta { delta, .. } = &event {
-                    on_text(delta)?;
+        let mut attempt = 0;
+        let message = loop {
+            let message: Result<AssistantMessage> = self.runtime.block_on(async {
+                let auth = self.auth().await?;
+                let mut model = self.model.clone();
+                if let Some(base_url) = auth.auth.base_url {
+                    model.base_url = base_url;
                 }
-                if let Some(message) = event.final_message() {
-                    return Ok(message.clone());
+                let options = StreamOptions {
+                    api_key: auth.auth.api_key,
+                    cancel: cancel.clone(),
+                    headers: auth.auth.headers,
+                    env: auth.env.unwrap_or_default(),
+                    reasoning: (self.model.reasoning && self.thinking != ThinkingLevel::Off)
+                        .then_some(self.thinking),
+                    ..StreamOptions::default()
+                };
+                let mut events = pi_ai::stream(&model, &context, options);
+                while let Some(event) = events.next().await {
+                    match &event {
+                        AssistantMessageEvent::ThinkingDelta { delta, .. } => {
+                            on_delta(StreamDelta::Thinking(delta))?
+                        }
+                        AssistantMessageEvent::TextDelta { delta, .. } => {
+                            on_delta(StreamDelta::Text(delta))?
+                        }
+                        _ => {}
+                    }
+                    if let Some(message) = event.final_message() {
+                        return Ok(message.clone());
+                    }
+                }
+                bail!("provider stream ended without a final message")
+            });
+            let message = message?;
+            let outcome = classify(
+                &message,
+                self.model.context_window,
+                attempt,
+                cancel.is_cancelled(),
+            );
+            if outcome == Outcome::Overflow {
+                return Err(ContextOverflow.into());
+            }
+            if outcome == Outcome::Retry {
+                attempt += 1;
+                let delay = pi_ai::retry::retry_delay_ms(1000, None, attempt);
+                self.runtime.block_on(async {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
+                    }
+                });
+                if !cancel.is_cancelled() {
+                    on_delta(StreamDelta::Retry)?;
+                    continue;
                 }
             }
-            bail!("provider stream ended without a final message")
-        });
-        let message = message?;
+            break message;
+        };
         if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
             bail!(
                 "{}",
@@ -160,8 +289,8 @@ fn to_messages(messages: &[Value], model: &Model) -> Vec<Message> {
             Some("user") => match &message["content"] {
                 Value::String(text) => converted.push(Message::user(text)),
                 Value::Array(blocks) => {
-                    // Tool results, then any text the user sent mid-turn (steering).
-                    for block in blocks.iter().filter(|b| b["type"] != "text") {
+                    // Tool results first, then user content (text and/or images).
+                    for block in blocks.iter().filter(|b| b["type"] == "tool_result") {
                         let id = block["tool_use_id"].as_str().unwrap_or_default().to_owned();
                         converted.push(Message::ToolResult(ToolResultMessage {
                             tool_name: names.get(&id).cloned().unwrap_or_default(),
@@ -173,8 +302,32 @@ fn to_messages(messages: &[Value], model: &Model) -> Vec<Message> {
                             ..ToolResultMessage::default()
                         }));
                     }
-                    for block in blocks.iter().filter(|b| b["type"] == "text") {
-                        converted.push(Message::user(block["text"].as_str().unwrap_or_default()));
+                    let mut user_blocks = Vec::new();
+                    for block in blocks.iter().filter(|b| b["type"] != "tool_result") {
+                        match block["type"].as_str() {
+                            Some("text") => user_blocks.push(ContentBlock::text(
+                                block["text"].as_str().unwrap_or_default(),
+                            )),
+                            Some("image") if !model.input.iter().any(|i| i == "image") => {
+                                user_blocks.push(ContentBlock::text(
+                                    "[image omitted: model has no image input]",
+                                ))
+                            }
+                            Some("image") => user_blocks.push(ContentBlock::Image {
+                                data: block["data"].as_str().unwrap_or_default().to_owned(),
+                                mime_type: block["mime_type"]
+                                    .as_str()
+                                    .unwrap_or("image/png")
+                                    .to_owned(),
+                            }),
+                            _ => {}
+                        }
+                    }
+                    if !user_blocks.is_empty() {
+                        converted.push(Message::User(UserMessage {
+                            content: UserContent::Blocks(user_blocks),
+                            timestamp: 0,
+                        }));
                     }
                 }
                 _ => {}
@@ -224,6 +377,44 @@ fn to_messages(messages: &[Value], model: &Model) -> Vec<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn failed(error: &str) -> AssistantMessage {
+        AssistantMessage {
+            stop_reason: StopReason::Error,
+            error_message: Some(error.into()),
+            ..AssistantMessage::default()
+        }
+    }
+
+    #[test]
+    fn classify_maps_overflow_retries_transient_errors_and_stops() {
+        let overflow = failed("prompt is too long: 250000 tokens > 200000 maximum");
+        assert_eq!(classify(&overflow, 200_000, 0, false), Outcome::Overflow);
+        assert_eq!(
+            classify(&overflow, 200_000, MAX_RETRIES, true),
+            Outcome::Overflow
+        );
+        let transient = failed("503 Service Unavailable: overloaded");
+        assert_eq!(classify(&transient, 200_000, 0, false), Outcome::Retry);
+        assert_eq!(
+            classify(&transient, 200_000, MAX_RETRIES - 1, false),
+            Outcome::Retry
+        );
+        assert_eq!(
+            classify(&transient, 200_000, MAX_RETRIES, false),
+            Outcome::Done
+        );
+        assert_eq!(classify(&transient, 200_000, 0, true), Outcome::Done);
+        assert_eq!(
+            classify(&failed("invalid api key"), 200_000, 0, false),
+            Outcome::Done
+        );
+        let ok = AssistantMessage {
+            stop_reason: StopReason::Stop,
+            ..AssistantMessage::default()
+        };
+        assert_eq!(classify(&ok, 200_000, 0, false), Outcome::Done);
+    }
 
     #[test]
     fn tool_results_keep_the_id_and_name_of_their_call() {
@@ -300,6 +491,58 @@ mod tests {
                 thinking_signature: Some("sig-123".into()),
                 redacted: false,
             }]
+        );
+    }
+
+    #[test]
+    fn user_images_convert_to_image_and_text_blocks() {
+        let model = pi_ai::models::builtin_models()
+            .iter()
+            .find(|model| model.provider == "anthropic" && model.id == "claude-sonnet-5-5")
+            .expect("model is in the builtin catalog")
+            .clone();
+        let messages = [json!({
+            "role": "user",
+            "content": [
+                { "type": "image", "data": "QUJD", "mime_type": "image/png" },
+                { "type": "text", "text": "what is this?" }
+            ]
+        })];
+        let converted = to_messages(&messages, &model);
+        let Message::User(msg) = &converted[0] else {
+            panic!("expected a user message")
+        };
+        assert_eq!(
+            msg.content,
+            UserContent::Blocks(vec![
+                ContentBlock::Image {
+                    data: "QUJD".into(),
+                    mime_type: "image/png".into(),
+                },
+                ContentBlock::text("what is this?"),
+            ])
+        );
+    }
+
+    #[test]
+    fn images_become_text_for_models_without_image_input() {
+        let mut model = pi_ai::models::builtin_models()
+            .iter()
+            .find(|model| model.provider == "anthropic" && model.id == "claude-sonnet-5-5")
+            .expect("model is in the builtin catalog")
+            .clone();
+        model.input.retain(|i| i != "image");
+        let messages = [json!({ "role": "user", "content": [
+            { "type": "image", "data": "AAAA", "mime_type": "image/png" }
+        ] })];
+        let Message::User(user) = &to_messages(&messages, &model)[0] else {
+            panic!("expected a user message")
+        };
+        assert_eq!(
+            user.content,
+            UserContent::Blocks(vec![ContentBlock::text(
+                "[image omitted: model has no image input]"
+            )])
         );
     }
 }

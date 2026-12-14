@@ -2,11 +2,7 @@
 //! model as an error result so it can recover.
 
 use anyhow::{Context, Result, bail, ensure};
-use hypo_core::{
-    redact::redact,
-    search,
-    store::{self, Connection},
-};
+use hypo_core::{redact::redact, search, store::Connection};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -135,7 +131,7 @@ fn edit_file(_: &Ctx, input: &Value) -> Result<String> {
 fn memory_search(ctx: &Ctx, input: &Value) -> Result<String> {
     let query = input["query"].as_str().unwrap_or("");
     let limit = input["limit"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
-    let hits = search::search(&store::load_all(ctx.conn)?, query, limit);
+    let hits = search::search(ctx.conn, query, limit)?;
     if hits.is_empty() {
         return Ok("no matching sessions".into());
     }
@@ -313,8 +309,18 @@ fn bash(command: &str, cancel: &CancellationToken) -> Result<String> {
     };
     let mut text = String::from_utf8_lossy(&stdout.join().unwrap_or_default()).into_owned();
     text.push_str(&String::from_utf8_lossy(&stderr.join().unwrap_or_default()));
-    text.push_str(&format!("\n[exit {}]", status.code().unwrap_or(-1)));
-    Ok(truncate(text))
+    Ok(with_status(truncate(text), status))
+}
+
+/// Appends the status after truncation so it survives large output.
+fn with_status(mut text: String, status: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => text.push_str(&format!("\n[exit {code}]")),
+        (None, Some(sig)) => text.push_str(&format!("\n[killed by signal {sig}]")),
+        (None, None) => text.push_str("\n[exit ?]"),
+    }
+    text
 }
 
 fn truncate(mut text: String) -> String {
@@ -332,13 +338,32 @@ fn truncate(mut text: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CancellationToken, Connection, Ctx, definitions, run, search_at};
+    use super::{
+        CancellationToken, Connection, Ctx, MAX_OUTPUT_BYTES, definitions, run, search_at,
+    };
     use serde_json::{Value, json};
     use std::{
         io::{Read, Write},
         net::TcpListener,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn large_output_keeps_exit_code_at_end() {
+        let cmd = format!(
+            "head -c {} /dev/zero | tr '\\0' a; exit 3",
+            MAX_OUTPUT_BYTES * 2
+        );
+        let out = super::bash(&cmd, &CancellationToken::new()).unwrap();
+        assert!(out.ends_with("\n[exit 3]"), "{}", &out[out.len() - 80..]);
+        assert!(out.contains("[truncated "));
+    }
+
+    #[test]
+    fn signal_kill_is_reported() {
+        let out = super::bash("kill -9 $$", &CancellationToken::new()).unwrap();
+        assert!(out.ends_with("\n[killed by signal 9]"), "{out}");
+    }
 
     #[test]
     fn schemas_require_the_string_arguments() {
@@ -357,14 +382,8 @@ mod tests {
         );
         assert_eq!(required("memory_search"), serde_json::json!([]));
         assert_eq!(required("web_search"), serde_json::json!(["query"]));
-        let names: Vec<&str> = defs
-            .iter()
-            .map(|d| d["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            names,
-            ["edit_file", "bash", "memory_search", "web_search"]
-        );
+        let names: Vec<&str> = defs.iter().map(|d| d["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["edit_file", "bash", "memory_search", "web_search"]);
         let memory = defs.iter().find(|d| d["name"] == "memory_search").unwrap();
         assert_eq!(
             memory["input_schema"]["properties"]["query"]["type"],

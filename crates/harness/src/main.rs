@@ -1,6 +1,8 @@
 mod agent;
+mod compact;
 mod connect;
 mod diagram;
+mod image;
 mod interrupt;
 mod llm;
 mod models;
@@ -34,8 +36,8 @@ use std::{
 };
 
 const BASE_PROMPT: &str = "You are a coding agent running in the user's terminal. \
-Use the tools to inspect and change files in the working directory. Read and write files with `bash`; \
-use `edit_file` only for a unique in-place replacement. Be concise. \
+Use the tools to inspect and change files in the working directory. Prefer `edit_file` when modifying existing files; \
+use `bash` for shell commands, reading files, and creating new files. Be concise. \
 You have a local memory of the user's past coding sessions (Cursor, Claude, Codex, Copilot and this harness): \
 call memory_search when earlier decisions or context would help, and web_search when you need current external docs or facts.
 
@@ -83,6 +85,9 @@ struct Cli {
     /// Default: the model you last switched to.
     #[arg(long, env = "HARNESS_MODEL")]
     model: Option<String>,
+    /// Thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+    #[arg(long, env = "HARNESS_THINKING")]
+    thinking: Option<String>,
     /// Skip indexing recent sessions at startup.
     #[arg(long)]
     no_sync: bool,
@@ -156,11 +161,21 @@ fn run() -> Result<()> {
             bail!("no prompt: stdin is not a terminal and it was empty");
         }
     }
-    let registry = providers::registry();
-    let llm = Llm::new(
+    let mut registry = providers::registry();
+    let mut llm = Llm::new(
         startup_model(&registry, cli.model.as_deref())?,
         providers::resolver(&registry),
     );
+    if let Some(level) = cli.thinking.as_deref() {
+        let Some(parsed) = llm::parse_thinking(level) else {
+            bail!(
+                "unknown thinking level `{level}`; expected off, minimal, low, medium, high, xhigh, or max"
+            );
+        };
+        llm.set_thinking(parsed);
+    } else if let Some(saved) = providers::last_thinking().and_then(|s| llm::parse_thinking(&s)) {
+        llm.set_thinking(saved);
+    }
 
     let interactive = prompt.is_empty();
     if interactive && !std::io::stdout().is_terminal() {
@@ -183,34 +198,62 @@ fn run() -> Result<()> {
     let mut agent = Agent::new(llm, system, conn, SessionLog::new(&cwd));
 
     if !interactive {
-        if !agent.turn(&prompt)? {
+        if !agent.turn(&prompt, Vec::new())? {
             std::process::exit(130);
         }
         return Ok(());
     }
-    eprintln!();
-    eprintln!(
-        "  {}  {} {}",
-        ui::accent(&ui::bold("◆ harness")),
-        ui::bold(&agent.llm.name()),
-        ui::dim(&format!(
-            "· {} · session {}",
-            ui::tilde(&cwd.to_string_lossy()),
-            ui::short_id(&agent.log.id)
-        ))
+    let rail = term::fg_rgb(46, 168, 255, "┃");
+    let model_name = agent.llm.name();
+    let model_display = match model_name.split_once('/') {
+        Some((provider, id)) => format!(
+            "{}{}",
+            term::fg_rgb(120, 128, 148, &format!("{provider}/")),
+            ui::bold(id)
+        ),
+        None => ui::bold(&model_name),
+    };
+    let mut header = String::from("\n");
+    let _ = writeln!(
+        header,
+        "  {rail} {}  {model_display}  {}",
+        term::fg_rgb(46, 168, 255, &ui::bold("HARNESS")),
+        term::fg_rgb(
+            120,
+            128,
+            148,
+            &format!("◈ {}", llm::thinking_name(agent.llm.thinking()))
+        ),
     );
-    eprintln!(
+    let _ = writeln!(
+        header,
+        "  {rail} {}",
+        term::fg_rgb(
+            120,
+            128,
+            148,
+            &format!(
+                "{}  ·  session {}  ·  {memory}  ·  /help",
+                ui::tilde(&cwd.to_string_lossy()),
+                ui::short_id(&agent.log.id),
+            )
+        )
+    );
+    let _ = writeln!(
+        header,
         "  {}",
-        ui::dim(&format!("{memory} · /help for commands and keys"))
+        term::hairline(ui::width().saturating_sub(4))
     );
     if agent.llm.check().is_err() {
-        eprintln!(
+        let _ = writeln!(
+            header,
             "  {} {}",
             ui::yellow(&format!("Not signed in to {}.", agent.llm.provider())),
             ui::dim("Type /login to sign in with an account, or /key to add an API key.")
         );
     }
-    repl::run(&mut agent, &registry)
+    eprint!("{header}");
+    repl::run(&mut agent, &mut registry, header)
 }
 
 /// The model `--model` or `HARNESS_MODEL` names, else the one last switched to, else the default.
@@ -229,7 +272,7 @@ fn system_prompt(conn: &Connection, cwd: &Path) -> Result<String> {
     let mut prompt = format!("{BASE_PROMPT}\n\nWorking directory: {}\n", cwd.display());
     prompt.push_str(&diagram::Graphics::from_env().hint());
     let records = store::load_folder(conn, &cwd.to_string_lossy())?;
-    let recent = search::search(&records, "", 5);
+    let recent = search::recent(&records, 5);
     if !recent.is_empty() {
         prompt.push_str("\nRecent sessions in this folder (local history, may be stale):\n");
         for hit in recent {
