@@ -60,6 +60,19 @@ fn clip(text: &str) -> String {
     format!("{head}\n[… truncated]")
 }
 
+/// A tool result's text: the string itself, or the text blocks of one that also carries screenshots.
+fn tool_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 /// Plain-text transcript of `messages` for the summarizer. Images and thinking are dropped.
 pub fn transcript(messages: &[Value]) -> String {
     let mut out = String::new();
@@ -84,7 +97,7 @@ pub fn transcript(messages: &[Value]) -> String {
                         } else {
                             ""
                         },
-                        clip(b["content"].as_str().unwrap_or_default())
+                        clip(&tool_text(&b["content"]))
                     )),
                     _ => None,
                 })
@@ -155,9 +168,12 @@ pub fn mask_old_results(messages: &mut [Value], keep_steps: usize) -> usize {
     let mut cleared = 0;
     for &i in &batches[..old] {
         for b in messages[i]["content"].as_array_mut().into_iter().flatten() {
-            let Some(text) = b["content"].as_str().filter(|_| b["type"] == "tool_result") else {
+            if b["type"] != "tool_result" {
                 continue;
-            };
+            }
+            // A result with screenshots keeps only its text, which is where most of the weight was.
+            let owned = tool_text(&b["content"]);
+            let text = owned.as_str();
             if text.starts_with("[output cleared:") {
                 continue;
             }

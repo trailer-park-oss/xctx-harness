@@ -271,6 +271,42 @@ impl Llm {
     }
 }
 
+/// How many of the newest tool results keep their screenshots when the history goes to the model.
+const MAX_TOOL_IMAGES: usize = 3;
+
+/// A tool result's content as blocks: text, and screenshots when `keep_images` and the model can see them.
+fn tool_result_content(
+    content: &Value,
+    keep_images: bool,
+    model_sees_images: bool,
+) -> Vec<ContentBlock> {
+    let Value::Array(blocks) = content else {
+        return vec![ContentBlock::text(content.as_str().unwrap_or_default())];
+    };
+    blocks
+        .iter()
+        .filter_map(|block| match block["type"].as_str() {
+            Some("text") => Some(ContentBlock::text(
+                block["text"].as_str().unwrap_or_default(),
+            )),
+            Some("image") if !model_sees_images => Some(ContentBlock::text(
+                "[screenshot omitted: model has no image input]",
+            )),
+            Some("image") if !keep_images => Some(ContentBlock::text(
+                "[earlier screenshot omitted; take a new one if you need it]",
+            )),
+            Some("image") => Some(ContentBlock::Image {
+                data: block["data"].as_str().unwrap_or_default().to_owned(),
+                mime_type: block["mime_type"]
+                    .as_str()
+                    .unwrap_or("image/png")
+                    .to_owned(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 fn to_tool(definition: &Value) -> Tool {
     Tool::new(
         definition["name"].as_str().unwrap_or_default(),
@@ -284,20 +320,43 @@ fn to_tool(definition: &Value) -> Tool {
 fn to_messages(messages: &[Value], model: &Model) -> Vec<Message> {
     let mut names = std::collections::HashMap::new();
     let mut converted = Vec::new();
-    for message in messages {
+    // Screenshots are expensive: only the newest few tool results keep theirs. The count runs from the end.
+    let mut images_left = MAX_TOOL_IMAGES;
+    let mut keep_images: std::collections::HashSet<(usize, usize)> =
+        std::collections::HashSet::new();
+    for (m, message) in messages.iter().enumerate().rev() {
+        let blocks = message["content"].as_array().map_or(&[][..], Vec::as_slice);
+        for (b, block) in blocks.iter().enumerate().rev() {
+            let has_image = block["type"] == "tool_result"
+                && block["content"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|x| x["type"] == "image"));
+            if has_image && images_left > 0 {
+                images_left -= 1;
+                keep_images.insert((m, b));
+            }
+        }
+    }
+    for (m, message) in messages.iter().enumerate() {
         match message["role"].as_str() {
             Some("user") => match &message["content"] {
                 Value::String(text) => converted.push(Message::user(text)),
                 Value::Array(blocks) => {
                     // Tool results first, then user content (text and/or images).
-                    for block in blocks.iter().filter(|b| b["type"] == "tool_result") {
+                    for (b, block) in blocks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| b["type"] == "tool_result")
+                    {
                         let id = block["tool_use_id"].as_str().unwrap_or_default().to_owned();
                         converted.push(Message::ToolResult(ToolResultMessage {
                             tool_name: names.get(&id).cloned().unwrap_or_default(),
                             tool_call_id: id,
-                            content: vec![ContentBlock::text(
-                                block["content"].as_str().unwrap_or_default(),
-                            )],
+                            content: tool_result_content(
+                                &block["content"],
+                                keep_images.contains(&(m, b)),
+                                model.input.iter().any(|i| i == "image"),
+                            ),
                             is_error: block["is_error"].as_bool().unwrap_or(false),
                             ..ToolResultMessage::default()
                         }));

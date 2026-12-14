@@ -137,10 +137,17 @@ fn save_in(dir: &Path, id: &str, cwd: &str, model: &str, thinking: &str, message
 /// Image data would bloat the file; the model is told one was there.
 fn without_images(message: &Value) -> Value {
     let mut message = message.clone();
+    let placeholder = json!({ "type": "text", "text": "[image omitted from saved session]" });
     if let Some(blocks) = message["content"].as_array_mut() {
         for block in blocks {
             if block["type"] == "image" {
-                *block = json!({ "type": "text", "text": "[image omitted from saved session]" });
+                *block = placeholder.clone();
+            }
+            // A tool result may carry screenshots of its own.
+            for inner in block["content"].as_array_mut().into_iter().flatten() {
+                if inner["type"] == "image" {
+                    *inner = placeholder.clone();
+                }
             }
         }
     }
