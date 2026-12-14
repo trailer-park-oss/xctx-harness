@@ -143,6 +143,9 @@ impl Picker {
 /// Picker rows shown at once; the list scrolls past that.
 const PICKER_ROWS: usize = 8;
 
+/// A picker captured for mid-turn use: command, title, choices, initially selected row.
+type LivePicker = (&'static str, String, Vec<Choice>, usize);
+
 struct Term {
     state: Mutex<State>,
     exiting: AtomicBool,
@@ -151,7 +154,7 @@ struct Term {
     submit: Mutex<Option<mpsc::Sender<Submit>>>,
     /// Picker contents captured before each turn, so `/model` and `/think` can open while
     /// the agent (which owns the session) is busy: command → (title, choices, initial row).
-    live_pickers: Mutex<Vec<(&'static str, String, Vec<Choice>, usize)>>,
+    live_pickers: Mutex<Vec<LivePicker>>,
 }
 
 static TERM: OnceLock<Term> = OnceLock::new();

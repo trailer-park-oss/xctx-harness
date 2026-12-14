@@ -88,6 +88,9 @@ struct Cli {
     /// Thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
     #[arg(long, env = "HARNESS_THINKING")]
     thinking: Option<String>,
+    /// Resume a saved session: its id (or the start of it), or no value for this folder's latest.
+    #[arg(long, value_name = "ID", num_args = 0..=1, default_missing_value = "")]
+    resume: Option<String>,
     /// Skip indexing recent sessions at startup.
     #[arg(long)]
     no_sync: bool,
@@ -161,12 +164,26 @@ fn run() -> Result<()> {
             bail!("no prompt: stdin is not a terminal and it was empty");
         }
     }
+    let cwd = std::env::current_dir()?;
+    let saved = cli
+        .resume
+        .as_deref()
+        .map(|which| session::load(Some(which), &cwd))
+        .transpose()?;
     let mut registry = providers::registry();
-    let mut llm = Llm::new(
-        startup_model(&registry, cli.model.as_deref())?,
-        providers::resolver(&registry),
-    );
-    if let Some(level) = cli.thinking.as_deref() {
+    // A resumed session continues on its own model unless one is named; a model that has
+    // since left the catalog falls back to the usual default.
+    let model = match (&cli.model, &saved) {
+        (None, Some(saved)) => providers::select_model(&registry, &saved.model)
+            .or_else(|_| startup_model(&registry, None))?,
+        _ => startup_model(&registry, cli.model.as_deref())?,
+    };
+    let mut llm = Llm::new(model, providers::resolver(&registry));
+    if let (None, Some(saved)) = (&cli.thinking, &saved)
+        && let Some(level) = llm::parse_thinking(&saved.thinking)
+    {
+        llm.set_thinking(level);
+    } else if let Some(level) = cli.thinking.as_deref() {
         let Some(parsed) = llm::parse_thinking(level) else {
             bail!(
                 "unknown thinking level `{level}`; expected off, minimal, low, medium, high, xhigh, or max"
@@ -193,12 +210,21 @@ fn run() -> Result<()> {
             eprintln!("{}", ui::dim(&format!("hypomnema: {memory}")));
         }
     }
-    let cwd = std::env::current_dir()?;
     let system = system_prompt(&conn, &cwd)?;
-    let mut agent = Agent::new(llm, system, conn, SessionLog::new(&cwd));
+    let log = match &saved {
+        Some(saved) => SessionLog::with_id(saved.id.clone(), &cwd),
+        None => SessionLog::new(&cwd),
+    };
+    let mut agent = Agent::new(llm, system, conn, log);
+    let resumed = saved.is_some();
+    if let Some(saved) = saved {
+        agent.restore(saved.messages);
+    }
 
     if !interactive {
-        if !agent.turn(&prompt, Vec::new())? {
+        let finished = agent.turn(&prompt, Vec::new());
+        tools::kill_jobs();
+        if !finished? {
             std::process::exit(130);
         }
         return Ok(());
@@ -233,8 +259,9 @@ fn run() -> Result<()> {
             128,
             148,
             &format!(
-                "{}  ·  session {}  ·  {memory}  ·  /help",
+                "{}  ·  {} {}  ·  {memory}  ·  /help",
                 ui::tilde(&cwd.to_string_lossy()),
+                if resumed { "resumed" } else { "session" },
                 ui::short_id(&agent.log.id),
             )
         )

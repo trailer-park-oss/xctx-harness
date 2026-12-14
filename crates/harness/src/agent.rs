@@ -5,10 +5,10 @@ use crate::{
     compact,
     image::ImageAttachment,
     interrupt,
-    llm::{ContextOverflow, Llm, StreamDelta},
+    llm::{self, ContextOverflow, Llm, StreamDelta},
     models::{self, Spent},
     render::Markdown,
-    session::SessionLog,
+    session::{self, SessionLog},
     term, tools,
 };
 use anyhow::{Result, bail};
@@ -96,7 +96,25 @@ impl Agent {
     pub fn clear(&mut self) {
         self.messages.clear();
         self.context_used = 0;
+        self.save();
         self.sync_status();
+    }
+
+    /// Persist the conversation so `--resume` can continue it. Never fails the session.
+    fn save(&self) {
+        session::save(
+            &self.log.id,
+            &self.log.cwd(),
+            &self.llm.name(),
+            llm::thinking_name(self.llm.thinking()),
+            &self.messages,
+        );
+    }
+
+    /// Start from an earlier conversation (already validated by `session::load`).
+    pub fn restore(&mut self, messages: Vec<Value>) {
+        self.messages = messages;
+        self.turn_start = self.messages.len();
     }
 
     /// `Ok(false)` when the user interrupted the turn. An interrupted or failed turn keeps
@@ -144,6 +162,7 @@ impl Agent {
                 term::fg_rgb(104, 114, 132, &format!("└─ {secs:.1}s{used}"))
             ));
         }
+        self.save();
         self.sync_status();
         completed
     }

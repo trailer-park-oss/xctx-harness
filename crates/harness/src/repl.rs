@@ -178,6 +178,7 @@ pub fn run(agent: &mut Agent, registry: &mut ModelRegistry, header: String) -> R
         }
     }
     save_history(&history_path, &term::stop());
+    crate::tools::kill_jobs();
     Ok(())
 }
 
@@ -257,8 +258,7 @@ fn status_now() {
         ui::bold(&s.model),
         ui::dim(&format!("thinking {}", s.thinking))
     ));
-    if s.context_window > 0 {
-        let pct = s.context_used * 100 / s.context_window;
+    if let Some(pct) = (s.context_used * 100).checked_div(s.context_window) {
         say(&format!(
             "  {}",
             ui::dim(&format!(
