@@ -76,8 +76,8 @@ impl Client {
 }
 
 /// The actions, for the tool's description and the CLI's help.
-pub const ACTIONS: &str = "open <url> (shows a page: reuses your page, or opens one beside the terminal), \
-new_page <url> (a second page), pages, select <page>, close, navigate <url>|back|forward|reload, \
+pub const ACTIONS: &str = "open [url] (shows a page: reuses your page, or opens one beside the terminal; with no url, the start page), \
+new_page [url] (a second page), pages, select <page>, close, navigate <url>|back|forward|reload, \
 snapshot (the page as text, each interactive element tagged with a uid), screenshot, \
 click <uid> | click <x,y>, double_click, hover, fill <uid> <text>, type <text>, press <key> (Enter, Tab, Meta+a…), \
 scroll <up|down|top|bottom|uid>, wait <text>, eval <javascript>, console, network";
@@ -137,24 +137,23 @@ pub fn perform(client: &mut Client, action: &str, args: &Value) -> Result<Reply>
             ))
         }
         "open" => {
-            let url = need(args, "url", action)?;
             let pages = client.call("pages", json!({}))?;
-            let method = if pages["pages"].as_array().is_some_and(|p| !p.is_empty()) {
-                "navigate"
-            } else {
-                "new_page"
+            let has_page = pages["pages"].as_array().is_some_and(|p| !p.is_empty());
+            let reply = match (string(args, "url"), has_page) {
+                (Some(url), true) => {
+                    client.call("navigate", with_page(args, json!({ "url": url })))?
+                }
+                (Some(url), false) => client.call("new_page", json!({ "url": url }))?,
+                // "Open the browser": bring the page you have to the front, or open the start page.
+                (None, true) => client.call("select_page", page(args))?,
+                (None, false) => client.call("new_page", json!({}))?,
             };
-            Ok(text(page_line(
-                &client.call(method, with_page(args, json!({ "url": url })))?,
-            )))
+            Ok(text(page_line(&reply)))
         }
-        "new_page" | "new" => {
-            let url = need(args, "url", action)?;
-            Ok(text(page_line(&client.call(
-                "new_page",
-                json!({ "url": url, "focus": args["focus"] }),
-            )?)))
-        }
+        "new_page" | "new" => Ok(text(page_line(&client.call(
+            "new_page",
+            json!({ "url": args["url"], "focus": args["focus"] }),
+        )?))),
         "navigate" | "goto" => {
             let params = match string(args, "url") {
                 Some(url) => json!({ "url": url }),
