@@ -1,13 +1,18 @@
 //! Signing in from the chat: `/login` (browser or device login), `/key` (API key), and
 //! `/model`. Each opens a picker for anything missing, then switches to a model that can run.
 
-use crate::{agent::Agent, interrupt, llm::Llm, models, providers, term};
-use anyhow::Result;
+use crate::{
+    agent::Agent,
+    interrupt,
+    llm::{self, Llm},
+    models, providers, term,
+};
+use anyhow::{Result, bail};
 use hypo_core::ui;
 use pi_ai::ModelRegistry;
 
 /// `/login [provider]`.
-pub fn login(agent: &mut Agent, registry: &ModelRegistry, arg: &str) -> Result<()> {
+pub fn login(agent: &mut Agent, registry: &mut ModelRegistry, arg: &str) -> Result<()> {
     let choices = providers::login_providers();
     let Some(provider) = pick(arg, "Sign in with", &choices) else {
         return Ok(());
@@ -23,7 +28,10 @@ pub fn login(agent: &mut Agent, registry: &ModelRegistry, arg: &str) -> Result<(
     interrupt::end();
     term::requeue_steer();
     match result {
-        Ok(()) => use_provider(agent, registry, &provider, &format!("Signed in to {name}")),
+        Ok(()) => {
+            providers::refresh_provider(registry, &provider);
+            use_provider(agent, registry, &provider, &format!("Signed in to {name}"))
+        }
         Err(_) if cancel.is_cancelled() => {
             say(&ui::dim("  Sign-in cancelled."));
             Ok(())
@@ -61,39 +69,19 @@ pub fn key(agent: &mut Agent, registry: &ModelRegistry, arg: &str) -> Result<()>
 /// `/model [name]`: switch directly, or pick from the models of every connected provider.
 pub fn model(agent: &mut Agent, registry: &ModelRegistry, arg: &str) -> Result<()> {
     let model = if arg.is_empty() {
-        // The whole catalog, connected providers first; picking one that is not signed in
-        // switches to it and says so.
-        let connected = providers::connected(registry.providers().iter().map(String::as_str));
-        let current = agent.llm.name();
-        let mut all = registry.models();
-        all.sort_by_key(|model| !connected.contains(&model.provider));
-        let choices: Vec<term::Choice> = all
-            .into_iter()
-            .map(|model| {
-                let id = format!("{}/{}", model.provider, model.id);
-                let note = models::note(model, connected.contains(&model.provider), id == current);
-                term::Choice {
-                    label: id.clone(),
-                    id,
-                    note,
-                }
-            })
-            .collect();
-        let initial = choices.iter().position(|c| c.id == current).unwrap_or(0);
-        let Some(id) = term::select(
-            "Model · context · $ per M tokens in/out",
-            choices,
-            initial,
-            "",
-        ) else {
+        let (choices, initial) = model_choices(agent, registry);
+        let Some(id) = term::select(MODEL_TITLE, choices, initial, "") else {
             return Ok(());
         };
         providers::select_model(registry, &id)?
     } else {
         providers::select_model(registry, arg)?
     };
+    let thinking = agent.llm.thinking();
     agent.llm = Llm::new(model, providers::resolver(registry));
+    agent.llm.set_thinking(thinking);
     providers::remember_model(&agent.llm.name());
+    agent.sync_status();
     let note = match agent.llm.check() {
         Ok(()) => String::new(),
         Err(_) => format!(" · {}", ui::yellow("not signed in, try /login or /key")),
@@ -101,6 +89,98 @@ pub fn model(agent: &mut Agent, registry: &ModelRegistry, arg: &str) -> Result<(
     say(&format!(
         "  {}{note}",
         ui::success(&format!("Using {}", ui::bold(&agent.llm.name())))
+    ));
+    Ok(())
+}
+
+const MODEL_TITLE: &str = "Select model";
+const THINK_TITLE: &str = "Thinking level";
+
+/// The `/model` picker: the whole catalog, connected providers first; picking one that is
+/// not signed in switches to it and says so.
+fn model_choices(agent: &Agent, registry: &ModelRegistry) -> (Vec<term::Choice>, usize) {
+    let connected = providers::connected(registry.providers().iter().map(String::as_str));
+    let current = agent.llm.name();
+    let mut all = registry.models();
+    all.sort_by_key(|model| !connected.contains(&model.provider));
+    let choices: Vec<term::Choice> = all
+        .into_iter()
+        .map(|model| {
+            let id = format!("{}/{}", model.provider, model.id);
+            let note = models::note(model, connected.contains(&model.provider), id == current);
+            term::Choice {
+                label: id.clone(),
+                id,
+                note,
+            }
+        })
+        .collect();
+    let initial = choices.iter().position(|c| c.id == current).unwrap_or(0);
+    (choices, initial)
+}
+
+/// The `/think` picker: every level with what it is for, the current one marked.
+fn think_choices(agent: &Agent) -> (Vec<term::Choice>, usize) {
+    let current = agent.llm.thinking();
+    let choices = llm::THINKING_LEVELS
+        .iter()
+        .map(|&(lvl, name, desc)| term::Choice {
+            id: name.to_owned(),
+            label: name.to_owned(),
+            note: if lvl == current {
+                format!("{desc} · current")
+            } else {
+                desc.to_owned()
+            },
+        })
+        .collect();
+    let initial = llm::THINKING_LEVELS
+        .iter()
+        .position(|&(lvl, _, _)| lvl == current)
+        .unwrap_or(3);
+    (choices, initial)
+}
+
+/// Capture both pickers so they can open mid-turn, while the agent holds the session.
+pub fn capture_live_pickers(agent: &Agent, registry: &ModelRegistry) {
+    let (choices, initial) = model_choices(agent, registry);
+    term::set_live_picker("/model", MODEL_TITLE, choices, initial);
+    let (choices, initial) = think_choices(agent);
+    term::set_live_picker("/think", THINK_TITLE, choices, initial);
+}
+
+/// `/think [level]`: pick a reasoning effort level, or set it directly.
+pub fn think(agent: &mut Agent, arg: &str) -> Result<()> {
+    let current = agent.llm.thinking();
+    let level = if arg.is_empty() {
+        let (choices, initial) = think_choices(agent);
+        let Some(id) = term::select(THINK_TITLE, choices, initial, "") else {
+            return Ok(());
+        };
+        llm::parse_thinking(&id).unwrap_or(current)
+    } else {
+        match llm::parse_thinking(arg) {
+            Some(lvl) => lvl,
+            None => bail!(
+                "unknown thinking level `{arg}`; expected one of: off, minimal, low, medium, high, xhigh, max"
+            ),
+        }
+    };
+    agent.llm.set_thinking(level);
+    let name = llm::thinking_name(level);
+    providers::remember_thinking(name);
+    agent.sync_status();
+    let note = if !agent.llm.model().reasoning {
+        format!(
+            " · {}",
+            ui::dim("current model does not advertise reasoning")
+        )
+    } else {
+        String::new()
+    };
+    say(&format!(
+        "  {}{note}",
+        ui::success(&format!("Thinking set to {}", ui::bold(name)))
     ));
     Ok(())
 }
@@ -117,8 +197,11 @@ fn use_provider(
         && agent.llm.check().is_err()
         && let Some(model) = default_model(registry, provider)
     {
+        let thinking = agent.llm.thinking();
         agent.llm = Llm::new(model.clone(), providers::resolver(registry));
+        agent.llm.set_thinking(thinking);
         providers::remember_model(&agent.llm.name());
+        agent.sync_status();
     }
     let now = match agent.llm.check() {
         Ok(()) => format!("using {}", ui::bold(&agent.llm.name())),

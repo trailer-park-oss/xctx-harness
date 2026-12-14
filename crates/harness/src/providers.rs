@@ -10,13 +10,15 @@ use futures::FutureExt;
 use hypo_core::store::data_dir;
 use hypo_core::ui;
 use pi_ai::auth::oauth::{builtin_oauth, builtin_oauth_providers, open_browser};
-use pi_ai::auth::resolve::AuthResolver;
+use pi_ai::auth::resolve::{AuthOverrides, AuthResolver};
 use pi_ai::auth::store::FileCredentialStore;
 use pi_ai::auth::{
     ApiKeyCredential, AuthError, AuthEvent, AuthInteraction, AuthPrompt, AuthResult, Credential,
     CredentialStore, LoginOptions, UpdateFn,
 };
+use pi_ai::model_lists::{AccountModelList, ModelListContext, Personalized};
 use pi_ai::{Model, ModelRegistry};
+use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 
@@ -32,11 +34,79 @@ pub fn runtime() -> &'static Runtime {
 }
 
 pub fn registry() -> ModelRegistry {
-    let (registry, error) = ModelRegistry::load_lenient(&data_dir().join("models.json"));
+    let (mut registry, error) = ModelRegistry::load_lenient(&data_dir().join("models.json"));
     if let Some(error) = error {
         eprintln!("warning: {error}");
     }
+    refresh_connected(&mut registry);
+    ensure_cursor_auto(&mut registry);
     registry
+}
+
+/// Fetch live account model lists (for example Cursor's full model list) for connected providers.
+/// Failures and timeouts are ignored so offline or slow networks fall back to the bundled catalog.
+pub fn refresh_connected(registry: &mut ModelRegistry) {
+    let providers: Vec<String> = connected(registry.providers().iter().map(String::as_str))
+        .into_iter()
+        .filter(|p| AccountModelList::for_provider(p).is_some())
+        .collect();
+    for provider in providers {
+        refresh_provider(registry, &provider);
+    }
+}
+
+pub fn refresh_provider(registry: &mut ModelRegistry, provider: &str) {
+    let Some(list) = AccountModelList::for_provider(provider) else {
+        return;
+    };
+    let catalog = registry.provider_models(provider);
+    let Some(sample_id) = catalog.first().map(|m| m.id.clone()) else {
+        return;
+    };
+    let resolver = resolver(registry);
+    let fetched = runtime().block_on(async {
+        let auth = resolver
+            .resolve_for_model(provider, &sample_id, &AuthOverrides::default())
+            .await
+            .ok()??;
+        let mut ctx = ModelListContext::new(auth.auth.api_key);
+        ctx.base_url = auth.auth.base_url;
+        tokio::time::timeout(Duration::from_secs(5), list.personalize(catalog, &ctx))
+            .await
+            .ok()?
+            .ok()
+    });
+    if let Some(Personalized::Models(models)) = fetched
+        && !models.is_empty()
+    {
+        registry.replace_provider_models(provider, models);
+    }
+    if provider == "cursor" {
+        ensure_cursor_auto(registry);
+    }
+}
+
+/// Cursor's "auto" router is selectable on every Cursor account; ensure it is always in the catalog.
+fn ensure_cursor_auto(registry: &mut ModelRegistry) {
+    if registry.find("cursor", "auto").is_some() {
+        return;
+    }
+    let Some(template) = registry.provider_models("cursor").into_iter().next() else {
+        return;
+    };
+    registry.upsert(Model {
+        id: "auto".into(),
+        name: "Auto".into(),
+        reasoning: true,
+        input: vec!["text".into(), "image".into()],
+        context_window: 200_000,
+        max_tokens: 64_000,
+        compat: Some(serde_json::json!({
+            "cursorModel": "default",
+            "cursorSlug": "default"
+        })),
+        ..template
+    });
 }
 
 /// The model the user last switched to (`provider/id`), so a restart resumes it.
@@ -49,6 +119,19 @@ pub fn last_model() -> Option<String> {
 pub fn remember_model(name: &str) {
     if let Err(error) = std::fs::write(data_dir().join("last-model"), format!("{name}\n")) {
         eprintln!("warning: could not save the model choice: {error}");
+    }
+}
+
+/// The thinking level the user last picked (`off`, `low`, `medium`, `high`, …).
+pub fn last_thinking() -> Option<String> {
+    let text = std::fs::read_to_string(data_dir().join("last-thinking")).ok()?;
+    let name = text.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+pub fn remember_thinking(name: &str) {
+    if let Err(error) = std::fs::write(data_dir().join("last-thinking"), format!("{name}\n")) {
+        eprintln!("warning: could not save the thinking level: {error}");
     }
 }
 

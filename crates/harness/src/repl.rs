@@ -4,7 +4,7 @@
 use crate::{
     agent::Agent,
     connect, models, providers,
-    term::{self, Submit},
+    term::{self, CommandInfo, Submit},
 };
 use anyhow::Result;
 use hypo_core::{store, ui};
@@ -14,7 +14,7 @@ use std::{os::unix::fs::PermissionsExt, path::Path};
 /// What a command sees.
 struct Session<'a> {
     agent: &'a mut Agent,
-    registry: &'a ModelRegistry,
+    registry: &'a mut ModelRegistry,
 }
 
 struct Command {
@@ -22,79 +22,125 @@ struct Command {
     about: &'static str,
     /// `Ok(false)` ends the session.
     run: fn(&mut Session, &str) -> Result<bool>,
+    /// Safe to run while the agent works, when the session is out of reach. `None` waits.
+    live: Option<fn(&str)>,
 }
 
 const COMMANDS: &[Command] = &[
     Command {
         name: "/help",
         about: "show this help",
+        live: Some(|_| help_now()),
         run: |_, _| help(),
     },
     Command {
         name: "/login",
         about: "sign in with a provider account (for example Cursor)",
+        live: None,
         run: |s, arg| connect::login(s.agent, s.registry, arg).map(|()| true),
     },
     Command {
         name: "/key",
         about: "add an API key (for example Anthropic)",
+        live: None,
         run: |s, arg| connect::key(s.agent, s.registry, arg).map(|()| true),
     },
     Command {
         name: "/model",
         about: "pick a model, or `/model <name>` to switch",
+        live: Some(|arg| pick_now("/model", arg)),
         run: |s, arg| connect::model(s.agent, s.registry, arg).map(|()| true),
+    },
+    Command {
+        name: "/think",
+        about: "set thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`)",
+        live: Some(|arg| pick_now("/think", arg)),
+        run: |s, arg| connect::think(s.agent, arg).map(|()| true),
     },
     Command {
         name: "/status",
         about: "show the model, its price, and what this session has used",
+        live: Some(|_| status_now()),
         run: |s, _| status(s.agent),
     },
     Command {
         name: "/clear",
         about: "forget the conversation",
+        live: None,
         run: |s, _| {
             s.agent.clear();
+            term::clear_transcript();
             say(&ui::dim("  conversation cleared"));
+            Ok(true)
+        },
+    },
+    Command {
+        name: "/compact",
+        about: "summarize older turns to free context",
+        live: None,
+        run: |s, _| {
+            if !s.agent.compact_now()? {
+                say(&ui::dim("  nothing to compact yet"));
+            }
             Ok(true)
         },
     },
     Command {
         name: "/exit",
         about: "quit (also Ctrl-D)",
+        live: None,
         run: |_, _| Ok(false),
     },
 ];
 
-const KEYS: &str = "While the agent works:
-Enter   steer: the message joins the current turn at its next step
-Tab     queue: the message runs as a new prompt after the turn
-Esc     interrupt the model or the running command (also Ctrl-C)
+const KEYS: &[(&str, &str)] = &[
+    (
+        "Enter",
+        "send; while the agent works, steer the current turn",
+    ),
+    (
+        "Tab",
+        "complete a command; while the agent works, queue the message",
+    ),
+    ("↑ ↓", "move through the command menu, or prompt history"),
+    (
+        "Esc, Ctrl-C",
+        "interrupt the model or command; clear the prompt",
+    ),
+    ("Ctrl-O", "expand or collapse thinking and tool details"),
+    ("Ctrl-V", "paste an image (or drop an image path)"),
+    ("Ctrl-J", "add a line"),
+    ("Ctrl-D", "quit"),
+];
 
-At the prompt: arrows for history, Tab completes a command, Ctrl-J adds a line,
-Ctrl-A/E start/end, Ctrl-U/W delete to start/word, Ctrl-C clears (twice quits).";
-
-pub fn run(agent: &mut Agent, registry: &ModelRegistry) -> Result<()> {
+pub fn run(agent: &mut Agent, registry: &mut ModelRegistry, header: String) -> Result<()> {
     let history_path = store::data_dir().join("history");
-    let names = COMMANDS.iter().map(|command| command.name).collect();
-    let prompts = term::start(load_history(&history_path), names)?;
+    let commands = COMMANDS
+        .iter()
+        .map(|command| CommandInfo {
+            name: command.name,
+            about: command.about,
+            live: command.live.is_some(),
+        })
+        .collect();
+    let prompts = term::start(
+        load_history(&history_path),
+        commands,
+        agent.status(),
+        header,
+    )?;
     let mut session = Session { agent, registry };
     while !term::exiting() {
-        // Prompts queued with Tab, or steering an interrupt left unused, run first.
-        let line = match term::next_queued() {
-            Some(line) => line,
+        // Prompts queued with Tab, or steering a failed turn left unused, run first.
+        let (line, images) = match term::next_queued() {
+            Some(line) => (line, Vec::new()),
             None => match prompts.recv() {
-                Ok(Submit::Prompt(line)) => line,
+                Ok(Submit::Prompt(prompt)) => (prompt.text, prompt.images),
                 Ok(Submit::Exit) | Err(_) => break,
             },
         };
-        term::note(&format!(
-            "\n{} {}\n",
-            ui::accent("❯"),
-            ui::bold(&mask_key(&line))
-        ));
-        let result = match slash_command(&line) {
-            Some(name) => match COMMANDS.iter().find(|command| command.name == name) {
+        let result = match (images.is_empty(), slash_command(&line)) {
+            (true, Some(name)) => match COMMANDS.iter().find(|command| command.name == name) {
                 Some(command) => {
                     let arg = line.split_once(' ').map_or("", |(_, rest)| rest.trim());
                     (command.run)(&mut session, arg)
@@ -107,10 +153,22 @@ pub fn run(agent: &mut Agent, registry: &ModelRegistry) -> Result<()> {
                     Ok(true)
                 }
             },
-            None => {
-                let done = session.agent.turn(&line).map(|_| true);
-                term::requeue_steer();
-                done
+            _ => {
+                let echo = mask_key(&line);
+                let badges: Vec<String> = images
+                    .iter()
+                    .enumerate()
+                    .map(|(i, img)| img.badge(i + 1))
+                    .collect();
+                term::note(&term::format_user_turn(&echo, &badges));
+                connect::capture_live_pickers(session.agent, session.registry);
+                let done = session.agent.turn(&line, images);
+                if matches!(done, Ok(false)) {
+                    term::hold_pending();
+                } else {
+                    term::requeue_steer();
+                }
+                done.map(|_| true)
             }
         };
         match result {
@@ -120,22 +178,98 @@ pub fn run(agent: &mut Agent, registry: &ModelRegistry) -> Result<()> {
         }
     }
     save_history(&history_path, &term::stop());
+    crate::tools::kill_jobs();
     Ok(())
 }
 
 fn help() -> Result<bool> {
-    for command in COMMANDS {
+    help_now();
+    Ok(true)
+}
+
+/// A heading, then `rows` with the first column padded to a common width.
+fn section(title: &str, rows: &[(String, String)]) {
+    say(&format!("  {}", ui::bold(title)));
+    let width = rows
+        .iter()
+        .map(|(k, _)| ui::display_width(k))
+        .max()
+        .unwrap_or(0);
+    for (key, about) in rows {
         say(&format!(
-            "  {} {}",
-            ui::accent(&ui::pad(command.name, 7)),
-            ui::dim(command.about)
+            "    {}  {}",
+            ui::accent(&ui::pad(key, width)),
+            ui::dim(about)
+        ));
+    }
+}
+
+fn help_now() {
+    let commands: Vec<_> = COMMANDS
+        .iter()
+        .map(|c| (c.name.to_owned(), c.about.to_owned()))
+        .collect();
+    say("");
+    section("Commands", &commands);
+    say("");
+    let keys: Vec<_> = KEYS
+        .iter()
+        .map(|(k, a)| (k.to_string(), a.to_string()))
+        .collect();
+    section("Keys", &keys);
+    say("");
+}
+
+/// A command typed while the agent works, run on its own thread. Only `live` commands get here.
+pub fn run_live(line: &str) {
+    let name = line.split_whitespace().next().unwrap_or("");
+    let arg = line.split_once(' ').map_or("", |(_, rest)| rest.trim());
+    if let Some(run) = COMMANDS
+        .iter()
+        .find(|c| c.name == name)
+        .and_then(|c| c.live)
+    {
+        run(arg);
+    }
+}
+
+/// `/model` or `/think` typed (or clicked) mid-turn: open its picker now from the snapshot
+/// taken before the turn; the choice runs as `<command> <id>` once the session is free.
+fn pick_now(command: &str, arg: &str) {
+    let chosen = if arg.is_empty() {
+        term::live_picker(command)
+    } else {
+        Some(arg.to_owned())
+    };
+    if let Some(id) = chosen {
+        term::run_command(format!("{command} {id}"));
+    }
+}
+
+/// `/status` while a turn is running: the status bar's numbers, since the session is busy.
+fn status_now() {
+    let Some(s) = term::status_snapshot() else {
+        return;
+    };
+    say("");
+    say(&format!(
+        "  {} {}  {}",
+        ui::accent("◆"),
+        ui::bold(&s.model),
+        ui::dim(&format!("thinking {}", s.thinking))
+    ));
+    if let Some(pct) = (s.context_used * 100).checked_div(s.context_window) {
+        say(&format!(
+            "  {}",
+            ui::dim(&format!(
+                "context {}k/{}k ({pct}%) · cost ${:.4}",
+                s.context_used / 1000,
+                s.context_window / 1000,
+                s.cost
+            ))
         ));
     }
     say("");
-    for line in KEYS.lines() {
-        say(&format!("  {}", ui::dim(line)));
-    }
-    Ok(true)
 }
 
 /// `/status`: the current model, its price, and the session's usage so far.

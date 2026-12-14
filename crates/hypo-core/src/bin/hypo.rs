@@ -83,7 +83,7 @@ fn run() -> Result<()> {
         Some(Cmd::Sync { days }) => sync(&mut conn, days),
         Some(Cmd::Search { query, limit, json }) => {
             let query = query.join(" ");
-            let hits = search::search(&store::load_all(&conn)?, &query, limit);
+            let hits = search::search(&conn, &query, limit)?;
             if json {
                 return print_json(&hits);
             }
@@ -108,7 +108,7 @@ fn run() -> Result<()> {
                 Some(folder) => store::load_folder(&conn, &canonical(folder)?)?,
                 None => store::load_all(&conn)?,
             };
-            let hits = search::search(&records, "", limit);
+            let hits = search::recent(&records, limit);
             if json {
                 return print_json(&hits);
             }
@@ -124,10 +124,10 @@ fn run() -> Result<()> {
 /// `hypo` alone: what happened in this folder, falling back to everything.
 fn default_listing(conn: &Connection) -> Result<()> {
     let cwd = std::env::current_dir()?;
-    let here = search::search(&store::load_folder(conn, &cwd.to_string_lossy())?, "", 8);
+    let here = search::recent(&store::load_folder(conn, &cwd.to_string_lossy())?, 8);
     let (hits, scope) = if here.is_empty() {
         (
-            search::search(&store::load_all(conn)?, "", 8),
+            search::recent(&store::load_all(conn)?, 8),
             "everywhere".to_owned(),
         )
     } else {
@@ -185,7 +185,7 @@ fn resume(conn: &Connection, target: &str) -> Result<()> {
     let (source, folder, session) = if let Some(Ok(found)) = by_id {
         found
     } else {
-        let hits: Vec<SessionHit> = search::search(&store::load_all(conn)?, target, 200)
+        let hits: Vec<SessionHit> = search::search(conn, target, 200)?
             .into_iter()
             .filter(|h| resume::supported(&h.source) && !h.session.is_empty())
             .take(9)

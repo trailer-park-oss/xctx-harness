@@ -2,24 +2,29 @@
 //! model as an error result so it can recover.
 
 use anyhow::{Context, Result, bail, ensure};
-use hypo_core::{
-    redact::redact,
-    search,
-    store::{self, Connection},
-};
+use hypo_core::{redact::redact, search, store::Connection};
 use serde_json::{Value, json};
 use std::{
     fs,
     io::Read,
     os::unix::process::CommandExt,
-    process::{Command, Stdio},
-    time::Duration,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
 const MAX_OUTPUT_BYTES: usize = 30_000;
 const SEARCH_URL: &str = "https://mcp.exa.ai/mcp";
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// A command still running after this long keeps going as a background job.
+const BASH_TIMEOUT: Duration = Duration::from_secs(120);
+/// Running background jobs allowed at once.
+const MAX_JOBS: usize = 4;
 
 /// What a tool needs besides its arguments.
 pub struct Ctx<'a> {
@@ -55,10 +60,31 @@ pub const TOOLS: &[Tool] = &[
         label: "Bash",
         description: "Run a shell command or script in the working directory. This is how you read and write files. \
                       Prefer one script (for example `python3 -c` or `sh`) for multi-step or parallel work. \
-                      Output is capped at 30 KB, so slice large files instead of printing them whole.",
-        args: &[("command", "string")],
+                      Output is capped at 30 KB, so slice large files instead of printing them whole. \
+                      A command still running after `timeout` seconds (default 120) is not killed: it becomes a \
+                      background job whose id is returned; use the `job` tool to wait for it or stop it.",
+        args: &[("command", "string"), ("timeout", "integer")],
         shown: "command",
-        run: |ctx, input| bash(arg(input, "command")?, ctx.cancel),
+        run: |ctx, input| {
+            let secs = input["timeout"]
+                .as_u64()
+                .map_or(BASH_TIMEOUT, Duration::from_secs);
+            bash(
+                arg(input, "command")?,
+                ctx.cancel,
+                secs.min(Duration::from_secs(3600)),
+            )
+        },
+    },
+    Tool {
+        name: "job",
+        label: "Job",
+        description: "Check on a background job started by a `bash` call that timed out. Returns the output \
+                      produced since the last check and whether it is still running or how it ended. \
+                      `wait` seconds (max 300) blocks until it finishes; `stop` kills it.",
+        args: &[("id", "integer"), ("wait", "integer"), ("stop", "boolean")],
+        shown: "id",
+        run: job,
     },
     Tool {
         name: "memory_search",
@@ -135,7 +161,7 @@ fn edit_file(_: &Ctx, input: &Value) -> Result<String> {
 fn memory_search(ctx: &Ctx, input: &Value) -> Result<String> {
     let query = input["query"].as_str().unwrap_or("");
     let limit = input["limit"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
-    let hits = search::search(&store::load_all(ctx.conn)?, query, limit);
+    let hits = search::search(ctx.conn, query, limit)?;
     if hits.is_empty() {
         return Ok("no matching sessions".into());
     }
@@ -277,9 +303,52 @@ fn parse_mcp_json(raw: &str) -> Result<Value> {
     bail!("empty web search response")
 }
 
+/// A command that outlived its timeout and keeps running. Its output keeps accumulating in `out`.
+struct Job {
+    id: u32,
+    child: Child,
+    out: Arc<Mutex<Vec<u8>>>,
+    /// Bytes of `out` already reported to the model.
+    seen: usize,
+    readers: Vec<JoinHandle<()>>,
+}
+
+static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+static NEXT_JOB: AtomicU32 = AtomicU32::new(1);
+
+fn jobs() -> std::sync::MutexGuard<'static, Vec<Job>> {
+    JOBS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn kill_group(child: &Child) {
+    // SAFETY: signals the process group `bash` created; a stale id at worst fails.
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+}
+
+/// Stop every background job; called when the session ends.
+pub fn kill_jobs() {
+    for job in jobs().iter_mut() {
+        kill_group(&job.child);
+        let _ = job.child.wait();
+    }
+}
+
+/// Output produced since the last report, truncated.
+fn fresh(job: &mut Job) -> String {
+    let out = job
+        .out
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let text = String::from_utf8_lossy(&out[job.seen.min(out.len())..]).into_owned();
+    job.seen = out.len();
+    truncate(text)
+}
+
 /// Runs `command` in its own process group, so cancelling kills everything it started.
-/// Stdin is closed: the prompt owns the keyboard.
-fn bash(command: &str, cancel: &CancellationToken) -> Result<String> {
+/// Stdin is closed: the prompt owns the keyboard. After `timeout` it becomes a background job.
+fn bash(command: &str, cancel: &CancellationToken, timeout: Duration) -> Result<String> {
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(command)
@@ -288,33 +357,131 @@ fn bash(command: &str, cancel: &CancellationToken) -> Result<String> {
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()?;
+    let out = Arc::new(Mutex::new(Vec::new()));
     let collect = |mut pipe: Box<dyn Read + Send>| {
+        let out = Arc::clone(&out);
         std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
-            bytes
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                out.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .extend_from_slice(&chunk[..n]);
+            }
         })
     };
-    let stdout = collect(Box::new(child.stdout.take().expect("piped")));
-    let stderr = collect(Box::new(child.stderr.take().expect("piped")));
+    let readers = vec![
+        collect(Box::new(child.stdout.take().expect("piped"))),
+        collect(Box::new(child.stderr.take().expect("piped"))),
+    ];
+    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if cancel.is_cancelled() {
-            // SAFETY: signals the process group created above; a stale id at worst fails.
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
+            kill_group(&child);
             let _ = child.wait();
             bail!("interrupted by user");
         }
+        if Instant::now() >= deadline {
+            return detach(child, out, readers, timeout);
+        }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let mut text = String::from_utf8_lossy(&stdout.join().unwrap_or_default()).into_owned();
-    text.push_str(&String::from_utf8_lossy(&stderr.join().unwrap_or_default()));
-    text.push_str(&format!("\n[exit {}]", status.code().unwrap_or(-1)));
-    Ok(truncate(text))
+    for reader in readers {
+        let _ = reader.join();
+    }
+    let bytes = out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    Ok(with_status(
+        truncate(String::from_utf8_lossy(&bytes).into_owned()),
+        status,
+    ))
+}
+
+/// Keep a timed-out command running as a job, or kill it when too many jobs are running.
+fn detach(
+    mut child: Child,
+    out: Arc<Mutex<Vec<u8>>>,
+    readers: Vec<JoinHandle<()>>,
+    timeout: Duration,
+) -> Result<String> {
+    let mut running = jobs();
+    // Jobs that already ended wait for their final report and don't count against the limit.
+    let alive = running
+        .iter_mut()
+        .filter_map(|job| job.child.try_wait().ok())
+        .filter(Option::is_none)
+        .count();
+    if alive >= MAX_JOBS {
+        kill_group(&child);
+        let _ = child.wait();
+        bail!(
+            "timed out after {}s and {MAX_JOBS} background jobs are already running; stop one with the job tool first",
+            timeout.as_secs()
+        );
+    }
+    let id = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
+    let mut job = Job {
+        id,
+        child,
+        out,
+        seen: 0,
+        readers,
+    };
+    let text = fresh(&mut job);
+    running.push(job);
+    Ok(format!(
+        "{text}\n[timed out after {}s; still running as job {id}. Use the job tool to wait for it or stop it.]",
+        timeout.as_secs()
+    ))
+}
+
+/// `job`: report on, wait for, or stop a background job.
+fn job(ctx: &Ctx, input: &Value) -> Result<String> {
+    let id = input["id"]
+        .as_u64()
+        .context("missing integer argument `id`")? as u32;
+    let wait = Duration::from_secs(input["wait"].as_u64().unwrap_or(0).min(300));
+    let stop = input["stop"].as_bool().unwrap_or(false);
+    let deadline = Instant::now() + wait;
+    loop {
+        {
+            let mut all = jobs();
+            let at = all.iter().position(|job| job.id == id).with_context(|| {
+                format!("no job {id}: it never existed or was already reported as finished")
+            })?;
+            if stop {
+                kill_group(&all[at].child);
+            }
+            if let Some(status) = all[at].child.try_wait()? {
+                let mut done = all.remove(at);
+                drop(all);
+                for reader in done.readers.drain(..) {
+                    let _ = reader.join();
+                }
+                return Ok(with_status(fresh(&mut done), status));
+            }
+            if !stop && (Instant::now() >= deadline || ctx.cancel.is_cancelled()) {
+                let text = fresh(&mut all[at]);
+                return Ok(format!("{text}\n[job {id} still running]"));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Appends the status after truncation so it survives large output.
+fn with_status(mut text: String, status: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => text.push_str(&format!("\n[exit {code}]")),
+        (None, Some(sig)) => text.push_str(&format!("\n[killed by signal {sig}]")),
+        (None, None) => text.push_str("\n[exit ?]"),
+    }
+    text
 }
 
 fn truncate(mut text: String) -> String {
@@ -332,13 +499,89 @@ fn truncate(mut text: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CancellationToken, Connection, Ctx, definitions, run, search_at};
+    use super::{
+        CancellationToken, Connection, Ctx, MAX_OUTPUT_BYTES, definitions, run, search_at,
+    };
     use serde_json::{Value, json};
     use std::{
         io::{Read, Write},
         net::TcpListener,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn large_output_keeps_exit_code_at_end() {
+        let cmd = format!(
+            "head -c {} /dev/zero | tr '\\0' a; exit 3",
+            MAX_OUTPUT_BYTES * 2
+        );
+        let out = super::bash(&cmd, &CancellationToken::new(), super::BASH_TIMEOUT).unwrap();
+        assert!(out.ends_with("\n[exit 3]"), "{}", &out[out.len() - 80..]);
+        assert!(out.contains("[truncated "));
+    }
+
+    #[test]
+    fn a_timed_out_command_becomes_a_job_that_can_be_waited_on() {
+        let cancel = CancellationToken::new();
+        let first = super::bash(
+            "echo started; sleep 1; echo done",
+            &cancel,
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(
+            first.contains("started") && first.contains("still running as job"),
+            "{first}"
+        );
+        let id: u64 = first
+            .split("as job ")
+            .nth(1)
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|n| n.parse().ok())
+            .expect("job id in the message");
+        let conn = Connection::open_in_memory().unwrap();
+        let ctx = Ctx {
+            conn: &conn,
+            cancel: &cancel,
+        };
+        let still = run(&ctx, "job", &json!({ "id": id })).unwrap();
+        assert!(still.contains("still running"), "{still}");
+        let end = run(&ctx, "job", &json!({ "id": id, "wait": 10 })).unwrap();
+        assert!(end.contains("done") && end.ends_with("\n[exit 0]"), "{end}");
+        let gone = run(&ctx, "job", &json!({ "id": id })).unwrap_err();
+        assert!(gone.to_string().contains("no job"), "{gone}");
+    }
+
+    #[test]
+    fn stopping_a_job_kills_it_and_the_job_limit_holds() {
+        let cancel = CancellationToken::new();
+        let conn = Connection::open_in_memory().unwrap();
+        let ctx = Ctx {
+            conn: &conn,
+            cancel: &cancel,
+        };
+        let started = super::bash("sleep 30", &cancel, Duration::from_millis(100)).unwrap();
+        let id: u64 = started
+            .split("as job ")
+            .nth(1)
+            .unwrap()
+            .split('.')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let stopped = run(&ctx, "job", &json!({ "id": id, "stop": true })).unwrap();
+        assert!(stopped.contains("killed by signal 9"), "{stopped}");
+        let missing = run(&ctx, "job", &json!({})).unwrap_err();
+        assert!(missing.to_string().contains("`id`"), "{missing}");
+    }
+
+    #[test]
+    fn signal_kill_is_reported() {
+        let out =
+            super::bash("kill -9 $$", &CancellationToken::new(), super::BASH_TIMEOUT).unwrap();
+        assert!(out.ends_with("\n[killed by signal 9]"), "{out}");
+    }
 
     #[test]
     fn schemas_require_the_string_arguments() {
@@ -357,13 +600,10 @@ mod tests {
         );
         assert_eq!(required("memory_search"), serde_json::json!([]));
         assert_eq!(required("web_search"), serde_json::json!(["query"]));
-        let names: Vec<&str> = defs
-            .iter()
-            .map(|d| d["name"].as_str().unwrap())
-            .collect();
+        let names: Vec<&str> = defs.iter().map(|d| d["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            ["edit_file", "bash", "memory_search", "web_search"]
+            ["edit_file", "bash", "job", "memory_search", "web_search"]
         );
         let memory = defs.iter().find(|d| d["name"] == "memory_search").unwrap();
         assert_eq!(
