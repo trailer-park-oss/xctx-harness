@@ -46,7 +46,10 @@ pub struct Ctx<'a> {
     pub conn: &'a Connection,
     /// Cancelled when the user interrupts; long-running tools stop early.
     pub cancel: &'a CancellationToken,
+    pub delegate: Option<&'a Delegate<'a>>,
 }
+
+type Delegate<'a> = dyn Fn(&str, &Value) -> Result<String> + 'a;
 
 /// A tool the model can call. Adding one is a `TOOLS` entry plus its `run` function.
 pub struct Tool {
@@ -54,7 +57,7 @@ pub struct Tool {
     /// Short name on the call line, `● Bash  cargo test`.
     pub label: &'static str,
     description: &'static str,
-    /// `(name, JSON type)`. `string` arguments are required; `string?` and others are optional.
+    /// Strings and arrays are required unless suffixed with `?`. Numbers and flags are optional.
     args: &'static [(&'static str, &'static str)],
     /// The argument shown after the label.
     pub shown: &'static str,
@@ -62,6 +65,37 @@ pub struct Tool {
 }
 
 pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "task",
+        label: "Agents",
+        description: "Delegate independent repository investigations in parallel. Provide 1–4 self-contained tasks with relevant paths. Each child has a fresh context, can only list directories and read text files here, and gets 8 model calls. Returns answers or errors in input order. Use only when parallel investigation is worth the extra cost.",
+        args: &[("tasks", "array")],
+        shown: "tasks",
+        run: |ctx, input| ctx.delegate.context("delegation unavailable")?("task", input),
+    },
+    Tool {
+        name: "spawn",
+        label: "Spawn",
+        description: "Start a persistent read-only agent terminal when the user requests background agents. Provide a self-contained task, optional folder under cwd and USD budget (default 1, checked between calls). Returns an id, NOT an answer. Use agents to check or collect results.",
+        args: &[
+            ("task", "string"),
+            ("folder", "string?"),
+            ("budget", "number"),
+        ],
+        shown: "task",
+        run: |ctx, input| ctx.delegate.context("delegation unavailable")?("spawn", input),
+    },
+    Tool {
+        name: "agents",
+        label: "Agents",
+        description: "List agent terminals or get a completed agent's answer by id. Do not poll repeatedly.",
+        args: &[("id", "string?")],
+        shown: "id",
+        run: |_, input| match input["id"].as_str() {
+            Some(id) => crate::agents::answer(id),
+            None => Ok(serde_json::to_string(&crate::agents::snapshot())?),
+        },
+    },
     Tool {
         name: "edit_file",
         label: "Edit",
@@ -147,7 +181,7 @@ pub const TOOLS: &[Tool] = &[
             ("id", "string?"),
             ("kind", "string?"),
             ("title", "string?"),
-            ("items", "array"),
+            ("items", "array?"),
             ("text", "string?"),
             ("value", "number"),
             ("item", "integer"),
@@ -201,7 +235,7 @@ pub fn definitions() -> Vec<Value> {
                     other => json!({ "type": other }),
                 };
                 properties.insert(name.into(), schema);
-                if kind == "string" {
+                if matches!(kind, "string" | "array") {
                     required.push(name);
                 }
             }
@@ -622,6 +656,7 @@ mod tests {
             .expect("job id in the message");
         let conn = Connection::open_in_memory().unwrap();
         let ctx = Ctx {
+            delegate: None,
             conn: &conn,
             cancel: &cancel,
         };
@@ -638,6 +673,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let conn = Connection::open_in_memory().unwrap();
         let ctx = Ctx {
+            delegate: None,
             conn: &conn,
             cancel: &cancel,
         };
@@ -675,6 +711,7 @@ mod tests {
             def["input_schema"]["required"].clone()
         };
         assert_eq!(required("bash"), serde_json::json!(["command"]));
+        assert_eq!(required("task"), serde_json::json!(["tasks"]));
         assert_eq!(
             required("edit_file"),
             serde_json::json!(["path", "old", "new"])
@@ -685,6 +722,9 @@ mod tests {
         assert_eq!(
             names,
             [
+                "task",
+                "spawn",
+                "agents",
                 "edit_file",
                 "bash",
                 "job",
@@ -728,6 +768,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         let cancel = CancellationToken::new();
         let ctx = Ctx {
+            delegate: None,
             conn: &conn,
             cancel: &cancel,
         };
@@ -864,6 +905,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         let cancel = CancellationToken::new();
         let ctx = Ctx {
+            delegate: None,
             conn: &conn,
             cancel: &cancel,
         };

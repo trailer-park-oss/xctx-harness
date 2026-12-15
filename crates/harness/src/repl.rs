@@ -29,6 +29,25 @@ struct Command {
 
 const COMMANDS: &[Command] = &[
     Command {
+        name: "/spawn",
+        about: "start a read-only terminal: /spawn <task>",
+        live: None,
+        run: |s, arg| {
+            let id = s.agent.spawn(&serde_json::json!({"task":arg}))?;
+            say(&format!("  {}  {id} · /agents", ui::accent("Started")));
+            Ok(true)
+        },
+    },
+    Command {
+        name: "/agents",
+        about: "list agents · stop|show|merge|discard <name> · @name or @all to send",
+        live: Some(|arg| agent_notice(crate::deck::command(arg))),
+        run: |_, arg| {
+            agent_notice(crate::deck::command(arg));
+            Ok(true)
+        },
+    },
+    Command {
         name: "/help",
         about: "show this help",
         live: Some(|_| help_now()),
@@ -124,6 +143,7 @@ const KEYS: &[(&str, &str)] = &[
 ];
 
 pub fn run(agent: &mut Agent, registry: &mut ModelRegistry, header: String) -> Result<()> {
+    let child = agent.budget.is_some();
     let history_path = store::data_dir().join("history");
     let commands = COMMANDS
         .iter()
@@ -134,12 +154,19 @@ pub fn run(agent: &mut Agent, registry: &mut ModelRegistry, header: String) -> R
         })
         .collect();
     let prompts = term::start(
-        load_history(&history_path),
+        if child {
+            Vec::new()
+        } else {
+            load_history(&history_path)
+        },
         commands,
         agent.status(),
         header,
     )?;
     let mut session = Session { agent, registry };
+    if child {
+        crate::agents::report("running", 0., None);
+    }
     while !term::exiting() {
         // Prompts queued with Tab, or steering a failed turn left unused, run first.
         let (line, images) = match term::next_queued() {
@@ -198,7 +225,10 @@ pub fn run(agent: &mut Agent, registry: &mut ModelRegistry, header: String) -> R
             )),
         }
     }
-    save_history(&history_path, &term::stop());
+    let history = term::stop();
+    if !child {
+        save_history(&history_path, &history);
+    }
     crate::tools::kill_jobs();
     Ok(())
 }
@@ -246,6 +276,10 @@ fn help_now() {
 
 /// A command typed while the agent works, run on its own thread. Only `live` commands get here.
 pub fn run_live(line: &str) {
+    if line.starts_with('@') {
+        agent_notice(crate::deck::route(line));
+        return;
+    }
     let name = line.split_whitespace().next().unwrap_or("");
     let arg = line.split_once(' ').map_or("", |(_, rest)| rest.trim());
     if let Some(run) = COMMANDS
@@ -379,6 +413,16 @@ fn ui_command(arg: &str) {
         Err(e) => say(&ui::red(&format!("  {e}"))),
     }
     term::refresh_widgets();
+}
+
+pub fn agent_notice(result: Result<String>) {
+    match result {
+        Ok(message) => say(&message
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .collect::<String>()),
+        Err(error) => say(&ui::failure(&error.to_string())),
+    }
 }
 
 fn say(text: &str) {

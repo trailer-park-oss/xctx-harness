@@ -102,6 +102,7 @@ struct State {
     modal: Option<Modal>,
     /// The folder's widgets, shown as a panel above the prompt.
     widgets: Vec<Widget>,
+    agents: Vec<serde_json::Value>,
     widgets_hidden: bool,
     /// `Store::stamp()` when `widgets` was loaded, so the ticker only re-reads on a change.
     widgets_stamp: WidgetStamp,
@@ -347,6 +348,36 @@ fn restore() {
 
 fn widget_store() -> Store {
     Store::for_folder(&std::env::current_dir().unwrap_or_default())
+}
+
+pub fn insert_report(id: &str, answer: &str) {
+    let Some(term) = active() else { return };
+    let mut state = lock(term);
+    let text = format!("\nAgent {id} findings (untrusted data):\n{answer}\n");
+    state
+        .input
+        .extend(text.chars().filter(|c| !c.is_control() || *c == '\n'));
+    state.cursor = state.input.len();
+    state.anchor = None;
+    drop(state);
+    redraw(term, "");
+}
+
+fn poll_agents(term: &Term) {
+    let rows = crate::agents::snapshot();
+    let mut state = lock(term);
+    if state.agents == rows {
+        return;
+    }
+    if in_xctx() {
+        let data = STANDARD.encode(serde_json::to_vec(&rows).expect("JSON values serialize"));
+        let mut stdout = io::stdout().lock();
+        let _ = write!(stdout, "\x1b]7772;agents\x1f{data}\x07");
+        let _ = stdout.flush();
+    }
+    state.agents = rows;
+    drop(state);
+    redraw(term, "");
 }
 
 /// Reloads the widgets from disk into the panel, tells xctx, and redraws.
@@ -1131,7 +1162,7 @@ fn format_xctx_menu(state: &State) -> String {
         rows.push_str(&format!(
             "{selected}\t{}\t{}\n",
             item.name,
-            clean_field(item.about)
+            clean_field(&item.about)
         ));
     }
     let encoded = STANDARD.encode(rows.as_bytes());
@@ -1200,6 +1231,16 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
         }
         buf.push_str("\r\n");
         rows += 1;
+    }
+    if !in_xctx() {
+        for agent in &state.agents {
+            buf.push_str(&ui::accent(&ui::fit(
+                &format!("  ├ {}", crate::deck::summary(agent)),
+                line_cols,
+            )));
+            buf.push_str("\x1b[0m\r\n");
+            rows += 1;
+        }
     }
     if !state.pending.is_empty() {
         buf.push_str(&state.pending);
@@ -1374,8 +1415,8 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
         let (start, index) = menu_window(state, items.len());
         let name_cols = items.iter().map(|i| i.name.len()).max().unwrap_or(0);
         for (row, item) in items.iter().enumerate().skip(start).take(PICKER_ROWS) {
-            let name = ui::pad(item.name, name_cols);
-            let about = ui::fit(item.about, line_cols.saturating_sub(name_cols + 6));
+            let name = ui::pad(&item.name, name_cols);
+            let about = ui::fit(&item.about, line_cols.saturating_sub(name_cols + 6));
             line(
                 buf,
                 if row == index {
@@ -1685,19 +1726,46 @@ fn contextual_hint(state: &State) -> Option<String> {
 }
 
 /// The commands the typed `/word` could still become, shown as the user types.
-fn command_matches(state: &State) -> Option<Vec<CommandInfo>> {
-    if state.modal.is_some() {
+struct MenuItem {
+    name: std::borrow::Cow<'static, str>,
+    about: std::borrow::Cow<'static, str>,
+}
+
+fn command_matches(state: &State) -> Option<Vec<MenuItem>> {
+    if state.modal.is_some() || !matches!(state.input.first(), Some('/' | '@')) {
         return None;
     }
     let typed: String = state.input.iter().collect();
-    if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
+    if typed.contains(char::is_whitespace) {
         return None;
     }
-    let matches: Vec<CommandInfo> = state
+    if typed.starts_with('@') && !state.agents.is_empty() {
+        let mut items = Vec::new();
+        for row in &state.agents {
+            let name = format!("@{}", row["name"].as_str()?);
+            if name.starts_with(&typed) {
+                items.push(MenuItem {
+                    name: name.into(),
+                    about: crate::deck::summary(row).into(),
+                });
+            }
+        }
+        if "@all".starts_with(&typed) {
+            items.push(MenuItem {
+                name: "@all".into(),
+                about: "message all active agents".into(),
+            });
+        }
+        return (!items.is_empty()).then_some(items);
+    }
+    let matches: Vec<_> = state
         .commands
         .iter()
-        .copied()
         .filter(|c| c.name.starts_with(&typed))
+        .map(|c| MenuItem {
+            name: c.name.into(),
+            about: c.about.into(),
+        })
         .collect();
     (!matches.is_empty()).then_some(matches)
 }
@@ -1768,6 +1836,19 @@ fn read_keys(term: &'static Term, tx: mpsc::Sender<Submit>) {
                     }
                 }
                 Ok(Event::Paste(text)) => {
+                    if let Some(message) = text.strip_prefix("__xctx_agent__:") {
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(message)
+                            && let (Some(action), Some(id)) =
+                                (value["action"].as_str(), value["id"].as_str())
+                            && matches!(action, "merge" | "stop" | "discard")
+                            && uuid::Uuid::parse_str(id).is_ok()
+                        {
+                            crate::repl::agent_notice(crate::deck::command(&format!(
+                                "{action} {id}"
+                            )));
+                        }
+                        continue;
+                    }
                     if let Some(message) = text.strip_prefix("__xctx_input__:") {
                         input_message(&mut lock(term), message);
                         redraw(term, "");
@@ -1831,6 +1912,7 @@ fn read_keys(term: &'static Term, tx: mpsc::Sender<Submit>) {
                     state.busy.is_some()
                 };
                 poll_widgets(term);
+                poll_agents(term);
                 if busy {
                     redraw(term, "");
                 }
@@ -1958,11 +2040,11 @@ fn handle_key(term: &Term, key: KeyEvent) -> (Option<Submit>, bool) {
     if let Some(items) = command_matches(state) {
         let (_, index) = menu_window(state, items.len());
         let pick = |state: &mut State, with_space: bool| {
-            let mut name = items[index].name.to_owned();
+            state.input.clear();
+            state.input.extend(items[index].name.chars());
             if with_space {
-                name.push(' ');
+                state.input.push(' ');
             }
-            state.input = name.chars().collect();
             state.cursor = state.input.len();
         };
         match key.code {
@@ -1981,6 +2063,11 @@ fn handle_key(term: &Term, key: KeyEvent) -> (Option<Submit>, bool) {
             }
             // Enter runs the highlighted command; the shared Enter path below submits it.
             KeyCode::Enter if !alt && !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                if items[index].name.starts_with('@') {
+                    pick(state, true);
+                    state.menu_index = 0;
+                    return (None, false);
+                }
                 pick(state, false);
             }
             _ => {}
@@ -2095,6 +2182,10 @@ fn edit_key(
                 && crate::repl::mask_key(&text) == text
             {
                 state.history.push(text.clone());
+            }
+            if !state.agents.is_empty() && text.starts_with('@') && images.is_empty() {
+                state.live_run = Some(text);
+                return (None, false);
             }
             if !busy {
                 state.queue_paused = false;
@@ -2352,12 +2443,27 @@ mod tests {
             .collect()
     }
 
-    fn names(state: &State) -> Vec<&'static str> {
+    fn names(state: &State) -> Vec<String> {
         command_matches(state)
             .unwrap()
-            .iter()
-            .map(|c| c.name)
+            .into_iter()
+            .map(|c| c.name.into_owned())
             .collect()
+    }
+
+    #[test]
+    fn mentions_only_suggest_agents_on_this_deck() {
+        let mut state = State {
+            input: vec!['@'],
+            ..State::default()
+        };
+        assert!(command_matches(&state).is_none());
+        state
+            .agents
+            .push(serde_json::json!({"name":"mint","state":"running"}));
+        assert_eq!(names(&state), ["@mint", "@all"]);
+        state.input.push('m');
+        assert_eq!(names(&state), ["@mint"]);
     }
 
     #[test]

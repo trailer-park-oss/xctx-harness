@@ -21,6 +21,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod tasks;
+
 static CARD_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn next_card_id() -> String {
@@ -47,6 +49,8 @@ pub struct Agent {
     /// Index of the running turn's first message; compaction moves it.
     turn_start: usize,
     conn: Connection,
+    pub budget: Option<f64>,
+    interactive: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -59,7 +63,29 @@ enum Compaction {
 }
 
 impl Agent {
-    pub fn new(llm: Llm, system: String, conn: Connection, log: SessionLog) -> Self {
+    pub fn new(
+        llm: Llm,
+        system: String,
+        conn: Connection,
+        log: SessionLog,
+        budget: Option<f64>,
+        interactive: bool,
+    ) -> Self {
+        let tools = if budget.is_some() {
+            vec![
+                tasks::inspect_schema(),
+                json!({
+                    "name":"ask","description":"Ask the user for a necessary clarification.",
+                    "input_schema":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}
+                }),
+            ]
+        } else {
+            let mut tools = tools::definitions();
+            if !interactive {
+                tools.retain(|t| t["name"] != "spawn" && t["name"] != "agents");
+            }
+            tools
+        };
         Self {
             log,
             llm,
@@ -67,10 +93,47 @@ impl Agent {
             context_used: 0,
             branch: git_branch(),
             system,
-            tools: tools::definitions(),
+            tools,
+            budget,
+            interactive,
             messages: Vec::new(),
             turn_start: 0,
             conn,
+        }
+    }
+
+    pub fn spawn(&self, input: &Value) -> Result<String> {
+        anyhow::ensure!(
+            self.interactive && self.budget.is_none(),
+            "spawn requires an interactive parent"
+        );
+        crate::deck::spawn(input, &self.log.id, &self.llm)
+    }
+
+    fn check_budget(&self) -> Result<()> {
+        if let Some(limit) = self.budget {
+            anyhow::ensure!(self.spent.cost < limit, "agent budget reached (${limit})");
+            anyhow::ensure!(
+                self.spent.calls < MAX_STEPS as u32,
+                "agent call limit reached"
+            );
+        }
+        Ok(())
+    }
+
+    fn child_tool(&self, name: &str, input: &Value) -> Result<String> {
+        match name {
+            "inspect" => tasks::inspect(&std::env::current_dir()?, input),
+            "ask" => {
+                let question =
+                    sanitize(input["question"].as_str().unwrap_or("")).replace('\n', " ");
+                anyhow::ensure!(!question.trim().is_empty(), "expected a question");
+                crate::agents::report("needs-you", self.spent.cost, Some(&question));
+                let answer = term::ask(&question, false);
+                crate::agents::report("running", self.spent.cost, None);
+                answer.ok_or_else(|| anyhow::anyhow!("question cancelled"))
+            }
+            _ => bail!("tool unavailable in a read-only agent"),
         }
     }
 
@@ -120,6 +183,9 @@ impl Agent {
     /// `Ok(false)` when the user interrupted the turn. An interrupted or failed turn keeps
     /// its completed tool steps (their side effects happened) plus a note to the model.
     pub fn turn(&mut self, user: &str, images: Vec<ImageAttachment>) -> Result<bool> {
+        if self.budget.is_some() {
+            crate::agents::report("running", self.spent.cost, None);
+        }
         let started = Instant::now();
         let before = self.spent;
         self.branch = git_branch();
@@ -136,6 +202,17 @@ impl Agent {
         }
         self.turn_start = self.messages.len();
         let completed = self.run_turn(user, images, &cancel);
+        if self.budget.is_some() && !matches!(completed, Ok(true)) {
+            crate::agents::report(
+                if completed.is_err() {
+                    "failed"
+                } else {
+                    "stopped"
+                },
+                self.spent.cost,
+                None,
+            );
+        }
         let start = self.turn_start;
         interrupt::end();
         term::set_thinking(None);
@@ -206,14 +283,19 @@ impl Agent {
                 return Ok(false);
             }
             term::set_busy(Some("Thinking…"));
+            self.check_budget()?;
             // What is on screen, fresh each step: the user may have edited a widget since the last one.
-            let system = format!(
-                "{}{}",
-                self.system,
-                widgets::context(
-                    &widgets::Store::for_folder(std::path::Path::new(&self.log.cwd())).list()
-                )
-            );
+            let system = if self.budget.is_some() {
+                std::borrow::Cow::Borrowed(self.system.as_str())
+            } else {
+                std::borrow::Cow::Owned(format!(
+                    "{}{}",
+                    self.system,
+                    widgets::context(
+                        &widgets::Store::for_folder(std::path::Path::new(&self.log.cwd())).list()
+                    )
+                ))
+            };
             let mut thinking_text = String::new();
             let mut thinking_flushed = false;
             let mut streamed_text = String::new();
@@ -277,6 +359,9 @@ impl Agent {
                 Err(error) => return Err(error),
             };
             self.spent.add(&reply.usage);
+            if self.budget.is_some() {
+                crate::agents::report("running", self.spent.cost, None);
+            }
             let prompt_tokens =
                 reply.usage.input + reply.usage.cache_read + reply.usage.cache_write;
             if prompt_tokens > 0 {
@@ -297,6 +382,10 @@ impl Agent {
                 // Messages typed during the answer keep the turn going.
                 let steer = self.take_steer();
                 if steer.is_empty() {
+                    if self.budget.is_some() {
+                        anyhow::ensure!(!streamed_text.trim().is_empty(), "empty agent answer");
+                        crate::agents::report("done", self.spent.cost, Some(&streamed_text));
+                    }
                     return Ok(true);
                 }
                 self.messages
@@ -320,23 +409,36 @@ impl Agent {
                     ui::fit(shown.lines().next().unwrap_or(""), 40)
                 );
                 term::set_busy(Some(busy_label.trim()));
-                let ctx = tools::Ctx {
-                    conn: &self.conn,
-                    cancel,
-                };
-                let bash_snapshots: Vec<(String, String)> = if name == "bash" {
-                    extract_bash_writes(shown)
-                        .into_iter()
-                        .filter_map(|path| {
-                            let before = read_regular(&path)?.unwrap_or_default();
-                            Some((path, before))
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let bash_snapshots: Vec<(String, String)> =
+                    if name == "bash" && self.budget.is_none() {
+                        extract_bash_writes(shown)
+                            .into_iter()
+                            .filter_map(|path| {
+                                let before = read_regular(&path)?.unwrap_or_default();
+                                Some((path, before))
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 let tool_started = Instant::now();
-                let outcome = tools::run(&ctx, name, input);
+                let outcome = if self.budget.is_some() {
+                    self.child_tool(name, input)
+                } else {
+                    let spent = std::cell::Cell::from_mut(&mut self.spent);
+                    let ctx = tools::Ctx {
+                        conn: &self.conn,
+                        cancel,
+                        delegate: Some(&|kind, input| match kind {
+                            "task" => tasks::run(&self.llm, spent, input, cancel),
+                            "spawn" if self.interactive => {
+                                crate::deck::spawn(input, &self.log.id, &self.llm)
+                            }
+                            _ => bail!("delegation unavailable"),
+                        }),
+                    };
+                    tools::run(&ctx, name, input)
+                };
                 if cancel.is_cancelled() {
                     results.push(tool_result(call, &outcome));
                     break;
@@ -422,6 +524,7 @@ impl Agent {
             }
             return Ok(cleared > 0);
         };
+        self.check_budget()?;
         term::set_busy(Some("Compacting…"));
         let request = [
             json!({ "role": "user", "content": compact::cap(compact::transcript(&self.messages[..split]), model.context_window) }),

@@ -99,6 +99,14 @@ Exit codes: `0` success, `1` error, `130` interrupted. Colors are off when outpu
 
 The system prompt asks the model to make the smallest change that works: check first whether the code is needed, then reuse what exists, then the standard library, then a dependency you already have. It follows the rules from [ponytail](https://github.com/DietrichGebert/ponytail).
 
+## Agent terminals
+
+Run `/spawn trace how a prompt reaches the model` in an interactive harness. Each agent has its own terminal and conversation. Open the Deck on the xctx tab or type `/agents` for names, states, cost and attach commands. Outside xctx, run `harness attach <id>` in another terminal. Ctrl-] detaches without stopping the agent.
+
+Type `@` to pick an agent, then send a follow-up or answer a question. `@all` sends to every active agent. `/agents show <name>` prints the answer; `/agents merge <name>` puts it in your draft for review. `/agents stop <name>` ends the process. `/agents discard <name>` removes the card and stops its terminal. Closing the parent ends its children.
+
+The Deck holds four agents. Their model tools can inspect directories and read text under the chosen folder, or ask you a question. They cannot edit or run commands. The `spawn` tool accepts `task`, optional `folder`, and a positive `budget` in USD (default $1). The limit uses reported cost between calls, so the final call can overshoot and unpriced models may report zero. Each terminal also stops requesting work after 40 calls.
+
 ## Tools
 
 The model can use:
@@ -107,10 +115,11 @@ The model can use:
 - `edit_file` for a unique in-place text replacement
 - `memory_search` for past sessions
 - `web_search` for current docs and the web
+- `task` for up to four parallel, read-only investigations. Ask the harness to delegate independent questions and include relevant paths. Each agent gets a fresh conversation with the same model, can list directories and read files under the working directory, and returns an answer or error. Interrupting the parent cancels the batch.
 
 Tools never ask for approval: writes, edits and commands run immediately in the working directory. Use it in a repository you can reset. `bash` runs with stdin closed, in its own process group, so an interrupt kills everything it started.
 
-One message can trigger at most 40 model calls. That keeps a runaway loop from running forever.
+The parent gets up to 40 model calls per message. Each delegated investigation gets up to 8 additional calls, billed to the session total.
 
 ## Memory
 

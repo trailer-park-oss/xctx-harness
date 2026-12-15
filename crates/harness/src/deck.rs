@@ -1,0 +1,156 @@
+//! Commands shared by the composer, native Deck and model.
+use crate::{
+    agents,
+    llm::{self, Llm},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::Value;
+
+pub fn check_budget(limit: f64) -> Result<()> {
+    ensure!(
+        limit.is_finite() && limit > 0.,
+        "budget must be positive USD"
+    );
+    Ok(())
+}
+
+pub fn spawn(input: &Value, parent: &str, llm: &Llm) -> Result<String> {
+    let task = input["task"].as_str().context("expected a task")?.trim();
+    ensure!(
+        !task.is_empty() && !task.starts_with('/'),
+        "provide a task, not a command"
+    );
+    let budget = input
+        .get("budget")
+        .map_or(Ok(1.), |v| v.as_f64().context("expected a USD budget"))?;
+    check_budget(budget)?;
+    let root = std::env::current_dir()?.canonicalize()?;
+    let path = input
+        .get("folder")
+        .map_or(Ok("."), |v| v.as_str().context("expected folder"))?;
+    let folder = root.join(path).canonicalize()?;
+    ensure!(
+        folder.is_dir() && folder.starts_with(root),
+        "expected a folder under the working directory"
+    );
+    ensure!(
+        agents::snapshot().len() < 4,
+        "Deck full; discard a finished agent first"
+    );
+    agents::start(
+        task,
+        &folder,
+        budget,
+        parent,
+        &llm.name(),
+        llm::thinking_name(llm.thinking()),
+    )
+}
+
+fn field<'a>(row: &'a Value, key: &str) -> &'a str {
+    row[key].as_str().unwrap_or_default()
+}
+
+pub fn summary(row: &Value) -> String {
+    let name = field(row, "name");
+    let state = field(row, "state");
+    let cost = row["cost"].as_f64().unwrap_or_default();
+    let task = field(row, "task");
+    format!("@{name}  {state}  ${cost:.4}  {task}")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+fn resolve<'a>(rows: &'a [Value], target: &str) -> Result<&'a str> {
+    let target = target.trim_start_matches('@');
+    ensure!(!target.is_empty(), "expected an agent name or id");
+    let mut matches = rows
+        .iter()
+        .filter(|r| field(r, "name") == target || field(r, "id").starts_with(target));
+    let row = matches.next().context("no matching agent; see /agents")?;
+    ensure!(matches.next().is_none(), "ambiguous agent id");
+    Ok(field(row, "id"))
+}
+
+pub fn command(args: &str) -> Result<String> {
+    let rows = agents::snapshot();
+    if args.is_empty() {
+        if rows.is_empty() {
+            return Ok("No agents · /spawn <task>".into());
+        }
+        return Ok(rows
+            .iter()
+            .map(|r| format!("{}  ·  harness attach {}", summary(r), field(r, "id")))
+            .collect::<Vec<_>>()
+            .join("\n"));
+    }
+    let (action, target) = args
+        .split_once(' ')
+        .context("/agents stop|merge|discard|show <name>")?;
+    let id = resolve(&rows, target.trim())?;
+    match action {
+        "stop" => agents::stop(id)?,
+        "discard" => agents::discard(id)?,
+        "show" => return agents::answer(id),
+        "merge" => {
+            let answer = agents::answer(id)?;
+            crate::term::insert_report(id, &answer);
+            return Ok("Report added to your draft · review and send".into());
+        }
+        _ => bail!("expected stop, discard, show or merge"),
+    }
+    Ok(format!("{action} · {target}"))
+}
+
+pub fn route(line: &str) -> Result<String> {
+    let (name, text) = line
+        .split_once(char::is_whitespace)
+        .context("expected @name <message>")?;
+    let text = text.trim();
+    ensure!(
+        !text.is_empty()
+            && !text.starts_with('/')
+            && !text
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
+        "send a message, not a command"
+    );
+    let rows = agents::snapshot();
+    if name == "@all" {
+        let mut sent = 0;
+        for row in &rows {
+            if !matches!(field(row, "state"), "failed" | "stopped") {
+                agents::send(field(row, "id"), text)?;
+                sent += 1;
+            }
+        }
+        ensure!(sent > 0, "no active agents");
+    } else {
+        agents::send(resolve(&rows, name)?, text)?;
+    }
+    Ok(format!("Sent to {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ambiguous_prefix_never_routes_to_the_first_child() {
+        let rows = [
+            json!({"name":"mint","id":"abc"}),
+            json!({"name":"sky","id":"abd"}),
+        ];
+        assert!(resolve(&rows, "ab").is_err());
+        assert_eq!(resolve(&rows, "@sky").unwrap(), "abd");
+        assert!(resolve(&rows, "@").is_err());
+    }
+    #[test]
+    fn invalid_budgets_do_not_start_children() {
+        for limit in [0., -1., f64::NAN, f64::INFINITY] {
+            assert!(check_budget(limit).is_err());
+        }
+    }
+}
