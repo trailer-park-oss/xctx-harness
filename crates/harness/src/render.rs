@@ -31,6 +31,53 @@ pub struct Markdown {
     table: Vec<String>,
     /// The `svg` or `mermaid` block being collected; shown when its fence closes.
     diagram: Option<diagram::Block>,
+    capture: CodeCapture,
+}
+
+/// Code blocks shown this session, raw, so their "Copy" link can put one on the clipboard.
+static CODE_BLOCKS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn code_block(n: usize) -> Option<String> {
+    CODE_BLOCKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(n)
+        .cloned()
+}
+
+/// Follows the raw stream line by line and keeps the text of each fenced block.
+#[derive(Default)]
+struct CodeCapture {
+    line: String,
+    open: Option<String>,
+}
+
+impl CodeCapture {
+    fn feed(&mut self, delta: &str, flush: bool) {
+        self.line.push_str(delta);
+        while let Some(end) = self
+            .line
+            .find('\n')
+            .map(|i| i + 1)
+            .or((flush && !self.line.is_empty()).then_some(self.line.len()))
+        {
+            let line: String = self.line.drain(..end).collect();
+            let fence = line.trim_start().starts_with("```");
+            match (&mut self.open, fence) {
+                (None, true) => self.open = Some(String::new()),
+                (Some(code), true) => {
+                    let code = std::mem::take(code);
+                    self.open = None;
+                    CODE_BLOCKS
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(code.trim_end_matches('\n').to_owned());
+                }
+                (Some(code), false) => code.push_str(&line),
+                (None, false) => {}
+            }
+        }
+    }
 }
 
 impl Markdown {
@@ -48,16 +95,19 @@ impl Markdown {
             graphics: diagram::Graphics::from_env(),
             table: Vec::new(),
             diagram: None,
+            capture: CodeCapture::default(),
         }
     }
 
     pub fn feed(&mut self, delta: &str) -> String {
         self.buf.push_str(delta);
+        self.capture.feed(delta, false);
         self.render(false)
     }
 
     /// Flushes held-back text and resets styles.
     pub fn finish(&mut self) -> String {
+        self.capture.feed("", true);
         let mut out = self.render(true);
         if self.color && (self.bold || self.code || self.fence) {
             out.push_str(RESET);
@@ -128,6 +178,20 @@ impl Markdown {
                     }
                     self.fence = !self.fence;
                     out.push_str(&ui::dim(line.trim_end()));
+                    if !self.fence {
+                        // The block just closed (the capture saw this line first): offer to copy it.
+                        let n = CODE_BLOCKS
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .len()
+                            .saturating_sub(1);
+                        let link =
+                            crate::term::harness_link(&format!("copy\x1f{n}"), &ui::dim("⧉ Copy"));
+                        if !link.is_empty() {
+                            out.push_str("  ");
+                            out.push_str(&link);
+                        }
+                    }
                     if line.ends_with('\n') {
                         out.push('\n');
                         out.push_str(INDENT);
@@ -347,6 +411,27 @@ mod tests {
         assert_eq!(whole, split);
         assert!(!whole.contains("**"));
         assert!(whole.contains("•"));
+    }
+
+    #[test]
+    fn code_blocks_are_captured_raw_across_deltas() {
+        let mut md = Markdown::new();
+        for delta in [
+            "Run:\n``",
+            "`sh\ncargo te",
+            "st -p x\necho **hi**\n```\ndone",
+        ] {
+            md.feed(delta);
+        }
+        md.finish();
+        // Other tests add blocks in parallel, so look for this one rather than at an index.
+        assert!(
+            CODE_BLOCKS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|b| b == "cargo test -p x\necho **hi**")
+        );
     }
 
     #[test]

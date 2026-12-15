@@ -191,3 +191,16 @@ Then check each behavior:
 7. **One-shot and pipes.** `echo "hello world" | harness --model cursor/ "count the words"` prints the answer and exits `0`. Ctrl-C during a one-shot exits `130`.
 8. **History and keys.** Up arrow brings back earlier prompts, `/he` plus Tab completes `/help`, Ctrl-C twice on an empty line quits.
 9. **hypo.** `hypo sync`, then `hypo`, `hypo search steered`, and `hypo resume` (pick a number, or `q` to cancel).
+
+## Widgets
+
+The agent can put small live elements on screen with the `ui` tool: a todo list, a note, a progress bar. Say "make a todo list for this" and it creates one and ticks items off as it works.
+
+In xctx they are native cards pinned to the top right of the pane: click a checkbox to cycle an item (todo → doing → done), click a title to fold the card, ✕ to remove it, and the pop-out button to open the widgets in their own split. The terminal keeps its scrollback and text selection. In other terminals the widgets are drawn above the prompt; `/ui mouse on` makes them clickable there, at the cost of the wheel and selection.
+
+Widgets are JSON files in `<data dir>/widgets/<folder>/`, shared by everything that shows or edits them. The agent sees what is on screen at every step, including edits you made, and sessions in the same folder share the same widgets.
+
+- `/ui` lists them; `/ui hide`, `/ui show`, `/ui check <id> <n>`, `/ui rm <id>`, `/ui clear`, `/ui detach`, `/ui mouse on|off`.
+- `harness ui watch` shows them in any other pane, with mouse and keys (↑↓ move, Space cycles an item, `c` folds, `x` removes, `q` quits). The agent still sees them.
+- `harness ui list|create|set|add|rm` edits them from scripts or other agents.
+- xctx protocol: the harness sends `OSC 7772 ; widgets <US> <base64 JSON {dir, widgets}>`; xctx answers clicks with the bracketed pastes `__xctx_widget__:cycle<US><id><US><n>` and `__xctx_widget__:remove<US><id>`.

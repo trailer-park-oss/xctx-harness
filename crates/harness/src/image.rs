@@ -16,6 +16,27 @@ pub struct ImageAttachment {
 }
 
 impl ImageAttachment {
+    /// Writes the image to a temp file (named by its content, so the same image is written once) so the
+    /// transcript can link to it: xctx previews it on hover and opens it on click.
+    pub fn saved_copy(&self) -> Option<std::path::PathBuf> {
+        let ext = self
+            .mime_type
+            .rsplit('/')
+            .next()
+            .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))?;
+        let hash = self.data.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
+        let dir = std::env::temp_dir().join("harness-images");
+        let path = dir.join(format!("{hash:016x}.{ext}"));
+        if !path.exists() {
+            let bytes = STANDARD.decode(&self.data).ok()?;
+            fs::create_dir_all(&dir).ok()?;
+            fs::write(&path, bytes).ok()?;
+        }
+        Some(path)
+    }
+
     pub fn badge(&self, index: usize) -> String {
         let kb = (self.bytes / 1024).max(1);
         format!("[Image #{index}: {} · {kb}KB]", self.label)
@@ -203,6 +224,27 @@ fn split_shell_paths(input: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attachment_is_saved_once_for_the_transcript_link() {
+        let img = ImageAttachment {
+            label: "shot".into(),
+            mime_type: "image/png".into(),
+            data: STANDARD.encode(b"not really a png"),
+            bytes: 16,
+        };
+        let path = img.saved_copy().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"not really a png");
+        assert_eq!(img.saved_copy().unwrap(), path);
+        let odd = ImageAttachment {
+            mime_type: "image/x.y z".into(),
+            ..img
+        };
+        assert!(
+            odd.saved_copy().is_none(),
+            "the extension comes from the mime type, so it must be plain"
+        );
+    }
 
     #[test]
     fn parses_quoted_and_escaped_image_paths() {

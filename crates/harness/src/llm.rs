@@ -192,12 +192,19 @@ impl Llm {
                     ..StreamOptions::default()
                 };
                 let mut events = pi_ai::stream(&model, &context, options);
+                // A reply can hold several text blocks (text, tool call, more text); without a break
+                // between them they print as one run-on line.
+                let mut seen_text = false;
                 while let Some(event) = events.next().await {
                     match &event {
+                        AssistantMessageEvent::TextStart { .. } if seen_text => {
+                            on_delta(StreamDelta::Text("\n\n"))?
+                        }
                         AssistantMessageEvent::ThinkingDelta { delta, .. } => {
                             on_delta(StreamDelta::Thinking(delta))?
                         }
                         AssistantMessageEvent::TextDelta { delta, .. } => {
+                            seen_text |= !delta.is_empty();
                             on_delta(StreamDelta::Text(delta))?
                         }
                         _ => {}
