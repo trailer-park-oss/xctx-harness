@@ -13,13 +13,15 @@ Research is read-only (optional folder). For coding set coding=true, omit folder
 A coding agent edits text in a private checkout, cannot run tests or shell commands, and never edits the parent directly. \
 Four cards maximum, $1 default reported-cost budget each, checked between calls; unpriced calls may report zero. \
 Do not silently switch to direct edits on failure. A returned ID means started, not finished. \
-Use current Deck state to avoid duplicate work; `agents` lists cards and `agents` with id retrieves a report. Don't poll in a loop. \
-For needs-you, relay the question and suggest @name <reply>. Users can type /agents, @all <message>, /spawn <research> or /code <task>.
-For research, Merge inserts a draft. For coding, Merge or /agents diff <name> shows numbered file diffs. \
-Only the user runs /agents apply <name> <review-code> <1,3|all> with the displayed code. Never invent a code, \
-run slash commands in bash, or bypass review by applying the checkout yourself. A stale review requires a fresh diff; \
-a conflict rejects the selection. After the user applies edits, inspect the actual parent changes and run relevant checks. \
-Stop keeps work for review; discard deletes the checkout.\n";
+Manage your own handoffs. Call spawn directly once per assignment, batching independent calls in one reply. \
+Set background=true only for launch-only requests. Otherwise the harness collects reports and coding diffs for you. \
+Never respawn running work. Use `agents` with action=wait and id if still running, or report for uncollected completed work. \
+For needs-you, relay the question and suggest @name <reply>. Never treat a question or timeout as a final report. \
+Synthesize research directly. For requested implementation, inspect the returned patch (agents action=review with id if missing), \
+and action=apply with id, the returned review key in review, and files=all or a comma-separated selection. Verify changes in the parent. \
+Only apply in-scope requested edits. For review-only, status, or user-managed work, leave the card and files alone. \
+If stale, review again; on conflicts leave pending edits intact. Use action=finish on your own collected agents after integration and verification \
+to release their slots. Never delete unapplied edits. Do not run slash commands in bash.\n";
 
 pub fn check_budget(limit: f64) -> Result<()> {
     ensure!(

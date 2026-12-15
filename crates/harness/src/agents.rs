@@ -57,6 +57,7 @@ struct AgentState {
     state: &'static str,
     cost: f64,
     last_answer: Option<String>,
+    collected: bool,
     alive: bool,
     initial_task: Option<String>,
     fallback_armed: bool,
@@ -79,6 +80,7 @@ struct AgentSession {
     pty_write: Mutex<()>,
     child: Mutex<Option<Child>>,
     state: Mutex<AgentState>,
+    changed: std::sync::Condvar,
     relay: Mutex<RelayState>,
     attach_sock_path: PathBuf,
     attach_shutdown: AtomicBool,
@@ -123,6 +125,7 @@ impl AgentSession {
             st.alive = false;
             st.initial_task = None;
             st.state = "stopped";
+            self.changed.notify_all();
         }
         self.close_attach_server();
     }
@@ -232,10 +235,12 @@ impl Manager {
             master,
             pty_write: Mutex::new(()),
             child: Mutex::new(Some(child)),
+            changed: std::sync::Condvar::new(),
             state: Mutex::new(AgentState {
                 state: "running",
                 cost: 0.0,
                 last_answer: None,
+                collected: false,
                 alive: true,
                 initial_task,
                 fallback_armed: false,
@@ -309,6 +314,33 @@ impl Manager {
         Ok(())
     }
 
+    fn finish(&self, session: &AgentSession) -> Result<String> {
+        if let Some(work) = &session.checkout {
+            ensure!(
+                !work
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .has_pending()?,
+                "unapplied files remain; review them or leave the card for the user"
+            );
+        }
+        {
+            let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            ensure!(
+                state.state == "done" && state.collected,
+                "collect the completed report before finishing"
+            );
+            state.alive = false;
+        }
+        session.stop_process();
+        self.agents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&session.id);
+        // Checkout::drop rechecks for late writes and retains any outstanding work.
+        Ok(format!("Finished @{}", session.name))
+    }
+
     fn shutdown_all(&self) {
         let already = self.report_shutdown.swap(true, Ordering::SeqCst);
         if !already {
@@ -352,6 +384,8 @@ impl Manager {
                 return;
             }
             st.last_answer = msg.answer;
+            st.collected = false;
+            session.changed.notify_all();
             if let Some(normalized) = normalize_state(&msg.state) {
                 // Do not flip to "done" on a startup report before the initial task is sent.
                 let waiting_for_initial =
@@ -479,11 +513,13 @@ pub fn snapshot() -> Vec<Value> {
 pub fn send(id: &str, text: &str) -> Result<()> {
     let mgr = current_manager().ok_or_else(|| anyhow!("no active agent sessions"))?;
     let session = mgr.get(id)?;
-    session.submit_text(text)?;
+    let _guard = session.pty_write.lock().unwrap_or_else(|p| p.into_inner());
     let mut st = session.state.lock().unwrap_or_else(|p| p.into_inner());
-    if st.alive {
-        st.state = "running";
-    }
+    ensure!(st.alive, "agent has exited");
+    pty::write_all_fd(session.master.as_raw_fd(), &format_submission(text))?;
+    st.state = "running";
+    st.collected = false;
+    st.last_answer = None;
     Ok(())
 }
 
@@ -499,6 +535,83 @@ pub fn stop(id: &str) -> Result<()> {
 pub fn discard(id: &str) -> Result<()> {
     let mgr = current_manager().ok_or_else(|| anyhow!("no active agent sessions"))?;
     mgr.discard(id)
+}
+
+fn collect(
+    session: &AgentSession,
+    wait: bool,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+    while wait && state.state == "running" && std::time::Instant::now() < deadline {
+        ensure!(!cancel.is_cancelled(), "cancelled");
+        state = session
+            .changed
+            .wait_timeout(state, Duration::from_millis(150))
+            .unwrap_or_else(|p| p.into_inner())
+            .0;
+    }
+    state.collected = state.state == "done" && state.last_answer.is_some();
+    Ok(json!({"name": session.name,"state":state.state,"coding":session.checkout.is_some(),"report":state.last_answer}).to_string())
+}
+
+pub fn handoff(id: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<String> {
+    let session = current_manager()
+        .context("no active agent sessions")?
+        .get(id)?;
+    let report = collect(&session, true, cancel)?;
+    let mut result = format!("Agent id: {id}\n{report}");
+    let ready = {
+        let st = session.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.collected
+    };
+    if ready && session.checkout.is_some() && !cancel.is_cancelled() {
+        result.push('\n');
+        match manage(&json!({"action":"review","id":id}), cancel) {
+            Ok(diff) => result.push_str(&diff),
+            Err(error) => result.push_str(&format!("Review unavailable: {error:#}")),
+        }
+    }
+    Ok(result)
+}
+pub fn manage(input: &Value, cancel: &tokio_util::sync::CancellationToken) -> Result<String> {
+    let id = input["id"].as_str();
+    let action = input["action"]
+        .as_str()
+        .unwrap_or(if id.is_some() { "report" } else { "list" });
+    if action == "list" {
+        return Ok(serde_json::to_string(&snapshot())?);
+    }
+    let manager = current_manager().context("no active agent sessions")?;
+    let session = manager.get(id.context("expected an agent id")?)?;
+    match action {
+        "wait" | "report" => collect(&session, action == "wait", cancel),
+        "finish" => manager.finish(&session),
+        "review" | "apply" => {
+            let mut work = session
+                .checkout
+                .as_ref()
+                .context("not a coding agent")?
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            ensure!(
+                state.state == "done" && state.collected,
+                "collect a completed coding report first"
+            );
+            let apply = if action == "apply" {
+                Some((
+                    input["review"].as_str().context("expected a review key")?,
+                    input["files"].as_str().context("expected files")?,
+                ))
+            } else {
+                None
+            };
+            work.handoff(apply)
+        }
+        _ => bail!("expected list, wait, report, review, apply or finish"),
+    }
 }
 
 /// Return the latest answer reported by a child agent.
@@ -655,6 +768,7 @@ fn run_pty_reader(session: Arc<AgentSession>) {
             }
         }
     }
+    session.changed.notify_all();
     session.close_attach_server();
 }
 
@@ -996,6 +1110,10 @@ mod tests {
         let id = mgr.start_command("fix auth bug", &dir, cmd, None).unwrap();
         let session = mgr.get(&id).unwrap();
 
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        assert!(collect(&session, true, &cancel).is_err());
+        assert!(mgr.finish(&session).is_err());
         // Wrong token must be ignored (prevents cross-session spoofing).
         let forged = ReportMessage {
             id: id.clone(),
@@ -1042,6 +1160,11 @@ mod tests {
             session.state.lock().unwrap().last_answer.as_deref(),
             Some("all tests pass")
         );
+        assert!(mgr.finish(&session).is_err());
+        let report = collect(&session, true, &tokio_util::sync::CancellationToken::new()).unwrap();
+        assert!(report.contains("all tests pass"));
+        mgr.finish(&session).unwrap();
+        assert!(mgr.snapshot().is_empty());
 
         mgr.shutdown_all();
         assert!(!mgr.report_sock_path.exists());

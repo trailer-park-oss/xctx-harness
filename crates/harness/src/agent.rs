@@ -215,7 +215,8 @@ impl Agent {
             ));
         }
         self.turn_start = self.messages.len();
-        let completed = self.run_turn(user, images, &cancel);
+        let mut tool_calls = 0usize;
+        let completed = self.run_turn(user, images, &cancel, &mut tool_calls);
         if self.budget.is_some() && !matches!(completed, Ok(true)) {
             crate::agents::report(
                 if completed.is_err() {
@@ -240,22 +241,22 @@ impl Agent {
                 &format!("[previous turn failed: {error:#}]"),
             ),
         }
+        let secs = started.elapsed().as_secs_f64();
         if matches!(completed, Ok(false)) {
-            term::note(&format!(
-                "  {}  {}\n",
-                ui::yellow("■ Interrupted"),
-                term::retry_link()
-            ));
-        }
-        if completed.is_ok() {
-            let secs = started.elapsed().as_secs_f64();
+            let footer = format_interrupted_footer(
+                secs,
+                tool_calls,
+                &term::retry_link(),
+                ui::width(),
+                ui::color(),
+            );
+            term::note(&footer);
+        } else if completed.is_ok() {
             let model = self.llm.model();
             let priced = models::priced(model);
             let used = self.spent.since(&before).summary(priced);
-            term::note(&format!(
-                "\n  {}\n",
-                term::fg_rgb(104, 114, 132, &format!("└─ {secs:.1}s{used}"))
-            ));
+            let footer = format_turn_footer(secs, tool_calls, &used, ui::width(), ui::color());
+            term::note(&footer);
         }
         self.save();
         self.sync_status();
@@ -267,6 +268,7 @@ impl Agent {
         user: &str,
         images: Vec<ImageAttachment>,
         cancel: &CancellationToken,
+        tool_calls: &mut usize,
     ) -> Result<bool> {
         if !user.is_empty() {
             self.log.append("user", user);
@@ -424,11 +426,12 @@ impl Agent {
                 let shown = tools::find(name)
                     .and_then(|tool| input[tool.shown].as_str())
                     .unwrap_or("");
-                let busy_label = format!(
-                    "Running {} {}",
-                    label(name).to_lowercase(),
-                    ui::fit(shown.lines().next().unwrap_or(""), 40)
-                );
+                let pre_snapshot = if matches!(name, "agents" | "spawn") {
+                    crate::agents::snapshot()
+                } else {
+                    Vec::new()
+                };
+                let busy_label = busy_tool_label(name, input, &pre_snapshot);
                 term::set_busy(Some(busy_label.trim()));
                 let bash_snapshots: Vec<(String, String)> =
                     if name == "bash" && self.budget.is_none() {
@@ -464,6 +467,7 @@ impl Agent {
                     results.push(tool_result(call, &outcome));
                     break;
                 }
+                *tool_calls += 1;
                 self.log.append_tool(
                     name,
                     shown,
@@ -477,8 +481,35 @@ impl Agent {
                         (before != after).then_some((path, before, after))
                     })
                     .collect();
-                emit_tool_row(name, input, &outcome, &bash_diffs);
+                let mut agent_snapshot = pre_snapshot;
+                if matches!(name, "agents" | "spawn") {
+                    for row in crate::agents::snapshot() {
+                        if !agent_snapshot.iter().any(|r| r["id"] == row["id"]) {
+                            agent_snapshot.push(row);
+                        }
+                    }
+                }
+                emit_tool_row(name, input, &outcome, &bash_diffs, &agent_snapshot);
                 results.push(tool_result(call, &outcome));
+            }
+            // Launch the whole batch before waiting so independent children run concurrently.
+            for (call, result) in calls.iter().zip(&mut results) {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if call["name"] != "spawn"
+                    || call["input"]["background"] == true
+                    || result["is_error"] == true
+                {
+                    continue;
+                }
+                let Some(id) = result["content"].as_str() else {
+                    continue;
+                };
+                term::set_busy(Some("Waiting for agents…"));
+                let handoff = crate::agents::handoff(id, cancel)
+                    .unwrap_or_else(|e| format!("Agent {id} started. Collection failed: {e:#}"));
+                result["content"] = Value::String(handoff);
             }
             if cancel.is_cancelled() {
                 // Calls that ran keep their results; the rest are marked cancelled so every
@@ -604,53 +635,347 @@ fn git_branch() -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+fn format_duration(secs: f64) -> String {
+    if secs >= 60.0 {
+        let total = secs.round() as u64;
+        format!("{}m {:02}s", total / 60, total % 60)
+    } else {
+        format!("{secs:.1}s")
+    }
+}
+
+fn format_turn_footer(
+    secs: f64,
+    tool_calls: usize,
+    usage_summary: &str,
+    width: usize,
+    color: bool,
+) -> String {
+    let dur = format_duration(secs);
+    let tools = if tool_calls > 0 {
+        format!(
+            " · {tool_calls} tool{}",
+            if tool_calls == 1 { "" } else { "s" }
+        )
+    } else {
+        String::new()
+    };
+    let text = ui::fit(
+        &format!("─ {dur}{tools}{usage_summary}"),
+        width.saturating_sub(2).max(16),
+    );
+    format!("\n  {}\n", term::fg_rgb_if(color, 104, 114, 132, &text))
+}
+
+fn format_interrupted_footer(
+    secs: f64,
+    tool_calls: usize,
+    retry_link: &str,
+    width: usize,
+    color: bool,
+) -> String {
+    let dur = format_duration(secs);
+    let tools = if tool_calls > 0 {
+        format!(
+            " · {tool_calls} tool{}",
+            if tool_calls == 1 { "" } else { "s" }
+        )
+    } else {
+        String::new()
+    };
+    let meta = format!("· {dur}{tools}");
+    let head = if color {
+        format!(
+            "{} {}",
+            term::fg_rgb_if(true, 251, 191, 36, "■ Interrupted"),
+            term::fg_rgb_if(
+                true,
+                104,
+                114,
+                132,
+                &ui::fit(&meta, width.saturating_sub(24).max(8))
+            )
+        )
+    } else {
+        ui::fit(
+            &format!("■ Interrupted {meta}"),
+            width.saturating_sub(2).max(16),
+        )
+    };
+    if retry_link.is_empty() {
+        format!("\n  {head}\n")
+    } else {
+        format!("\n  {head}  {retry_link}\n")
+    }
+}
+
 fn flush_thinking(thinking: &str) {
     term::set_thinking(None);
+    let id = next_card_id();
+    let Some((meta, collapsed, expanded)) =
+        format_thinking_block(&id, thinking, ui::width(), ui::color())
+    else {
+        return;
+    };
+    term::emit_card(&id, "thinking", "Thinking", &meta, "ok", thinking.trim());
+    // Thinking starts collapsed by default; Ctrl-O or clicking the card link expands it.
+    term::collapsible(id, collapsed, expanded, term::expanded());
+}
+
+fn format_thinking_block(
+    id: &str,
+    thinking: &str,
+    width: usize,
+    color: bool,
+) -> Option<(String, String, String)> {
     let lines: Vec<&str> = thinking.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.is_empty() {
-        return;
+        return None;
     }
-    let id = next_card_id();
-    let width = ui::width().saturating_sub(8);
     let meta = count(lines.len());
     let link_target = format!("xctx://card/{id}");
-    term::emit_card(&id, "thinking", "Thinking", &meta, "ok", thinking.trim());
-
-    let expanded_header = format!(
-        "\n  {}\n",
-        term::action_link(
-            &link_target,
-            &format!(
-                "{} {} {}",
-                term::fg_rgb(108, 118, 138, "▾"),
-                term::fg_rgb(156, 163, 176, "Thinking"),
-                term::fg_rgb(104, 114, 132, &format!("· {meta}"))
-            )
+    let wrap_link = |label: String| {
+        if term::in_xctx() {
+            term::action_link(&link_target, &label)
+        } else {
+            label
+        }
+    };
+    let expanded_label = if color {
+        format!(
+            "{} {} {}",
+            term::fg_rgb_if(true, 108, 118, 138, "▾"),
+            term::fg_rgb_if(true, 156, 163, 176, "Thinking"),
+            term::fg_rgb_if(true, 104, 114, 132, &format!("· {meta}")),
         )
-    );
+    } else {
+        format!("▾ Thinking · {meta}")
+    };
+    let expanded_header = format!("  {}\n", wrap_link(expanded_label));
+
+    let body_w = width.saturating_sub(6).max(16);
+    let rail = if color {
+        term::fg_rgb_if(true, 52, 58, 72, "│")
+    } else {
+        "|".to_owned()
+    };
     let mut body = String::new();
     for line in &lines {
-        body.push_str(&format!(
-            "  {} {}\n",
-            term::fg_rgb(52, 58, 72, "│"),
-            term::fg_rgb(132, 142, 162, &ui::fit(line, width))
-        ));
+        for wrapped in term::wrap_plain(&sanitize(line), body_w) {
+            let styled = if color {
+                term::fg_rgb_if(true, 132, 142, 162, &wrapped)
+            } else {
+                wrapped
+            };
+            body.push_str(&format!("  {rail} {styled}\n"));
+        }
     }
-    let preview = ui::fit(lines[0], width.saturating_sub(meta.len() + 18));
-    let collapsed = format!(
-        "\n  {}\n",
-        term::action_link(
-            &link_target,
-            &format!(
-                "{} {} {} {}",
-                term::fg_rgb(108, 118, 138, "▸"),
-                term::fg_rgb(156, 163, 176, "Thinking"),
-                term::fg_rgb(104, 114, 132, &format!("· {meta} ·")),
-                term::fg_rgb(104, 114, 132, &preview)
-            )
+
+    let prefix_w = ui::display_width(&format!("▸ Thinking · {meta}"));
+    let preview_budget = width.saturating_sub(prefix_w + 6);
+    let preview = if preview_budget >= 8 {
+        format!(" · {}", ui::fit(&sanitize(lines[0]).trim(), preview_budget))
+    } else {
+        String::new()
+    };
+    let collapsed_label = if color {
+        format!(
+            "{} {} {}{}",
+            term::fg_rgb_if(true, 108, 118, 138, "▸"),
+            term::fg_rgb_if(true, 156, 163, 176, "Thinking"),
+            term::fg_rgb_if(true, 104, 114, 132, &format!("· {meta}")),
+            term::fg_rgb_if(true, 104, 114, 132, &preview),
         )
-    );
-    term::collapsible(id, collapsed, format!("{expanded_header}{body}"), true);
+    } else {
+        format!("▸ Thinking · {meta}{preview}")
+    };
+    let collapsed = format!("  {}\n", wrap_link(collapsed_label));
+    Some((meta, collapsed, format!("{expanded_header}{body}")))
+}
+
+fn agent_action(input: &Value) -> &str {
+    input["action"]
+        .as_str()
+        .unwrap_or(if input["id"].is_string() {
+            "report"
+        } else {
+            "list"
+        })
+}
+
+fn resolve_agent_name(
+    id: &str,
+    outcome: Option<&Result<String>>,
+    snapshot: &[Value],
+) -> Option<String> {
+    if let Some(Ok(text)) = outcome {
+        if let Ok(val) = serde_json::from_str::<Value>(text)
+            && let Some(name) = val["name"].as_str().filter(|s| !s.is_empty())
+        {
+            return Some(name.to_owned());
+        }
+        if let Some(rest) = text.trim().strip_prefix("Finished @")
+            && let Some(name) = rest.split_whitespace().next().filter(|s| !s.is_empty())
+        {
+            return Some(name.to_owned());
+        }
+    }
+    snapshot
+        .iter()
+        .find(|row| row["id"].as_str() == Some(id))
+        .and_then(|row| row["name"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn agent_target_label(
+    id: Option<&str>,
+    outcome: Option<&Result<String>>,
+    snapshot: &[Value],
+) -> String {
+    let Some(id) = id.filter(|s| !s.is_empty()) else {
+        return "agent".to_owned();
+    };
+    if let Some(name) = resolve_agent_name(id, outcome, snapshot) {
+        format!("@{name}")
+    } else {
+        // Never dump a full 36-char UUID into the transcript.
+        format!("#{}", &id[..id.len().min(6)])
+    }
+}
+
+fn busy_tool_label(name: &str, input: &Value, snapshot: &[Value]) -> String {
+    match name {
+        "agents" => {
+            let action = agent_action(input);
+            let target = agent_target_label(input["id"].as_str(), None, snapshot);
+            match action {
+                "list" => "Checking agents".to_owned(),
+                "wait" => format!("Waiting on {target}"),
+                "report" => format!("Reading {target} report"),
+                "review" => format!("Reviewing {target} changes"),
+                "apply" => format!("Applying {target} edits"),
+                "finish" => format!("Finishing {target}"),
+                other => format!("Agents {other} {target}"),
+            }
+        }
+        "spawn" => {
+            let kind = if input["coding"].as_bool().unwrap_or(false) {
+                "coding agent"
+            } else {
+                "agent"
+            };
+            let task = ui::fit(
+                input["task"]
+                    .as_str()
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or(""),
+                32,
+            );
+            if task.is_empty() {
+                format!("Starting {kind}")
+            } else {
+                format!("Starting {kind} · {task}")
+            }
+        }
+        _ => {
+            let shown = tools::find(name)
+                .and_then(|tool| input[tool.shown].as_str())
+                .unwrap_or("");
+            format!(
+                "Running {} {}",
+                label(name).to_lowercase(),
+                ui::fit(shown.lines().next().unwrap_or(""), 40)
+            )
+        }
+    }
+}
+
+fn tool_display_arg(
+    name: &str,
+    input: &Value,
+    outcome: &Result<String>,
+    snapshot: &[Value],
+) -> String {
+    match name {
+        "agents" => {
+            let action = agent_action(input);
+            if action == "list" {
+                return "list".to_owned();
+            }
+            let target = agent_target_label(input["id"].as_str(), Some(outcome), snapshot);
+            match action {
+                "apply" => match input["files"].as_str().filter(|s| !s.is_empty()) {
+                    Some(files) => format!("apply {target} ({files})"),
+                    None => format!("apply {target}"),
+                },
+                other => format!("{other} {target}"),
+            }
+        }
+        "spawn" => {
+            let task = sanitize(
+                input["task"]
+                    .as_str()
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or(""),
+            );
+            if input["coding"].as_bool().unwrap_or(false) {
+                format!("[code] {task}")
+            } else {
+                task
+            }
+        }
+        _ => {
+            let raw = match tools::find(name) {
+                Some(tool) => input[tool.shown].as_str().unwrap_or("").to_owned(),
+                None => input.to_string(),
+            };
+            sanitize(raw.lines().next().unwrap_or(""))
+        }
+    }
+}
+
+fn parse_review_stats(text: &str) -> (usize, usize, usize) {
+    let mut files = 0usize;
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("+++ ") || trimmed.starts_with("diff --git ") {
+            // Count file headers once (`+++ ` covers unified diffs).
+            if trimmed.starts_with("+++ ") {
+                files += 1;
+            }
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    (files, added, removed)
+}
+
+fn extract_spawn_target(text: &str, snapshot: &[Value]) -> Option<String> {
+    let trimmed = text.trim();
+    if let Some(name) = resolve_agent_name(trimmed, None, snapshot) {
+        return Some(format!("@{name}"));
+    }
+    // Check if any token in the output is a known agent UUID or @name.
+    for tok in trimmed.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ':')) {
+        if tok.starts_with('@') && tok.len() > 1 {
+            return Some(tok.to_owned());
+        }
+        if uuid::Uuid::parse_str(tok).is_ok()
+            && let Some(name) = resolve_agent_name(tok, None, snapshot)
+        {
+            return Some(format!("@{name}"));
+        }
+    }
+    None
 }
 
 fn emit_tool_row(
@@ -658,17 +983,89 @@ fn emit_tool_row(
     input: &Value,
     outcome: &Result<String>,
     bash_diffs: &[(String, String, String)],
+    snapshot: &[Value],
 ) {
     let id = next_card_id();
+    let first_arg = tool_display_arg(name, input, outcome, snapshot);
+    let card_status = if outcome.is_err() { "err" } else { "ok" };
+    let card_body = format_card_body(name, input, outcome, snapshot);
+    term::emit_card(
+        &id,
+        "tool",
+        label(name),
+        &first_arg,
+        card_status,
+        &card_body,
+    );
+
+    let (collapsed, expanded, open) = format_tool_row(
+        &id,
+        name,
+        input,
+        outcome,
+        bash_diffs,
+        snapshot,
+        ui::width(),
+        ui::color(),
+        term::in_xctx(),
+        term::expanded(),
+    );
+    term::collapsible(id, collapsed, expanded, open);
+}
+
+fn format_card_body(
+    name: &str,
+    input: &Value,
+    outcome: &Result<String>,
+    snapshot: &[Value],
+) -> String {
+    if name == "edit_file" {
+        let old = input["old"].as_str().unwrap_or("");
+        let new = input["new"].as_str().unwrap_or("");
+        let mut diff_text = changed_lines(old, new)
+            .into_iter()
+            .map(|(sign, line)| format!("{sign} {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Err(err) = outcome {
+            if !diff_text.is_empty() {
+                diff_text.push_str("\n\n");
+            }
+            diff_text.push_str(&format!("error: {err:#}"));
+        }
+        return diff_text;
+    }
+    if name == "agents" {
+        return match outcome {
+            Ok(text) => summarize_agents_plain_body(input, text, snapshot),
+            Err(err) => format!("{err:#}"),
+        };
+    }
+    match outcome {
+        Ok(text) => text.clone(),
+        Err(err) => format!("{err:#}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_tool_row(
+    id: &str,
+    name: &str,
+    input: &Value,
+    outcome: &Result<String>,
+    bash_diffs: &[(String, String, String)],
+    snapshot: &[Value],
+    width: usize,
+    color: bool,
+    in_xctx: bool,
+    global_expanded: bool,
+) -> (String, String, bool) {
     let link_target = format!("xctx://card/{id}");
     let arg = |key: &str| input[key].as_str().unwrap_or("");
-    let detail = match tools::find(name) {
-        Some(tool) => arg(tool.shown).to_owned(),
-        None => input.to_string(),
-    };
-    let first_arg = detail.lines().next().unwrap_or("");
-    let width = ui::width().saturating_sub(14);
-    let mut summary_tag = short_summary(name, input, outcome);
+    let first_arg = tool_display_arg(name, input, outcome, snapshot);
+
+    let (mut summary_plain, mut summary_styled) =
+        short_summary_pair(name, input, outcome, snapshot, color);
     if !bash_diffs.is_empty() {
         let (mut added, mut removed) = (0usize, 0usize);
         for (_, before, after) in bash_diffs {
@@ -680,83 +1077,110 @@ fn emit_tool_row(
                 }
             }
         }
-        summary_tag = format!(
-            "{} {} {summary_tag}",
-            ui::green(&format!("+{added}")),
-            ui::red(&format!("-{removed}"))
-        );
+        let diff_plain = format!("+{added} -{removed}");
+        summary_plain = format!("{diff_plain} {summary_plain}");
+        summary_styled = if color {
+            format!(
+                "{} {} {summary_styled}",
+                term::fg_rgb_if(true, 74, 222, 128, &format!("+{added}")),
+                term::fg_rgb_if(true, 248, 113, 113, &format!("-{removed}")),
+            )
+        } else {
+            summary_plain.clone()
+        };
     }
 
-    let card_status = if outcome.is_err() { "err" } else { "ok" };
-    let card_body = if name == "edit_file" {
-        let mut diff_text = changed_lines(arg("old"), arg("new"))
-            .into_iter()
-            .map(|(sign, line)| format!("{sign} {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if let Err(err) = outcome {
-            if !diff_text.is_empty() {
-                diff_text.push_str("\n\n");
-            }
-            diff_text.push_str(&format!("error: {err:#}"));
-        }
-        diff_text
-    } else {
-        match outcome {
-            Ok(text) => text.clone(),
-            Err(err) => format!("{err:#}"),
-        }
-    };
-    term::emit_card(&id, "tool", label(name), first_arg, card_status, &card_body);
-
-    // The chevron and label toggle the row; a file path opens the file instead.
     let is_path = name == "edit_file" && !first_arg.is_empty();
-    let header = |chevron: &str, arg_cols: usize| {
-        let arg = term::fg_rgb(156, 163, 176, &ui::fit(first_arg, arg_cols));
-        let arg = if is_path {
-            term::file_link(first_arg, &format!("\x1b[4m{arg}\x1b[24m"))
+    let is_err = outcome.is_err();
+    let wrap_link = |text: String| {
+        if in_xctx {
+            term::action_link(&link_target, &text)
         } else {
-            term::action_link(&link_target, &arg)
-        };
-        format!(
-            "\n  {} {} {}\n",
-            term::action_link(
-                &link_target,
-                &format!(
-                    "{} {}",
-                    term::fg_rgb(46, 168, 255, chevron),
-                    ui::bold(&ui::pad(label(name), 6))
-                )
-            ),
-            arg,
-            term::action_link(&link_target, &summary_tag)
-        )
+            text
+        }
     };
-    let expanded_header = header("▾", width);
+
+    let build_header = |chevron: &str| {
+        // Reserve space for `  ` + chevron(1) + ` ` + label(6) + ` ` + summary + ` `
+        let summary_w = ui::display_width(&summary_plain);
+        let arg_cols = width.saturating_sub(13 + summary_w).max(10);
+        let fitted_arg = ui::fit(&first_arg, arg_cols);
+
+        let chevron_styled = if color {
+            let rgb = if is_err {
+                (248, 113, 113)
+            } else {
+                (46, 168, 255)
+            };
+            term::fg_rgb_if(true, rgb.0, rgb.1, rgb.2, chevron)
+        } else {
+            chevron.to_owned()
+        };
+        let label_padded = ui::pad(label(name), 6);
+        let label_styled = if color {
+            format!("\x1b[1;38;2;226;232;240m{label_padded}\x1b[0m")
+        } else {
+            label_padded
+        };
+        let arg_styled = if color {
+            term::fg_rgb_if(true, 164, 174, 192, &fitted_arg)
+        } else {
+            fitted_arg.clone()
+        };
+        let arg_part = if is_path && in_xctx {
+            let underlined = if color {
+                format!("\x1b[4m{arg_styled}\x1b[24m")
+            } else {
+                arg_styled
+            };
+            term::file_link(&first_arg, &underlined)
+        } else {
+            wrap_link(arg_styled)
+        };
+
+        let left = wrap_link(format!("{chevron_styled} {label_styled}"));
+        let right = wrap_link(summary_styled.clone());
+        if fitted_arg.is_empty() {
+            format!("  {left} {right}\n")
+        } else {
+            format!("  {left} {arg_part} {right}\n")
+        }
+    };
+
+    let expanded_header = build_header("▾");
+    let collapsed = build_header("▸");
+
     let mut expanded_body = String::new();
+    let rail = if color {
+        term::fg_rgb_if(true, 52, 58, 72, "│")
+    } else {
+        "|".to_owned()
+    };
     if name == "edit_file" {
-        expanded_body.push_str(&diff_preview(arg("old"), arg("new")));
+        expanded_body.push_str(&diff_preview_with(arg("old"), arg("new"), width, color));
     } else if !bash_diffs.is_empty() {
         for (path, before, after) in bash_diffs {
-            expanded_body.push_str(&format!(
-                "  {} {}\n",
-                term::fg_rgb(52, 58, 72, "│"),
-                term::file_link(path, &term::fg_rgb(156, 163, 176, path))
-            ));
-            expanded_body.push_str(&diff_preview(before, after));
+            let shown_path = if color {
+                term::fg_rgb_if(true, 164, 174, 192, path)
+            } else {
+                path.clone()
+            };
+            let path_part = if in_xctx {
+                term::file_link(path, &shown_path)
+            } else {
+                shown_path
+            };
+            expanded_body.push_str(&format!("  {rail} {path_part}\n"));
+            expanded_body.push_str(&diff_preview_with(before, after, width, color));
         }
     }
-    expanded_body.push_str(&summarize(name, outcome));
+    expanded_body.push_str(&summarize_with(
+        name, input, outcome, snapshot, width, color,
+    ));
 
-    let arg_w = width.saturating_sub(24).max(16);
-    let collapsed = header("▸", arg_w);
-    let open = name == "edit_file" || !bash_diffs.is_empty() || term::expanded();
-    term::collapsible(
-        id,
-        collapsed,
-        format!("{expanded_header}{expanded_body}"),
-        open,
-    );
+    // Auto-open errors and diffs so failures and edits are immediately legible; other tools start compact.
+    let open = is_err || name == "edit_file" || !bash_diffs.is_empty() || global_expanded;
+    (collapsed, format!("{expanded_header}{expanded_body}"), open)
 }
 
 /// Extract file paths written via heredoc redirections in a `bash` command
@@ -880,12 +1304,26 @@ fn sanitize(text: &str) -> String {
         .collect()
 }
 
-fn short_summary(name: &str, input: &Value, outcome: &Result<String>) -> String {
+fn short_summary_pair(
+    name: &str,
+    input: &Value,
+    outcome: &Result<String>,
+    snapshot: &[Value],
+    color: bool,
+) -> (String, String) {
+    let dim_s = |s: &str| term::fg_rgb_if(color, 114, 124, 144, s);
+    let green_s = |s: &str| term::fg_rgb_if(color, 74, 222, 128, s);
+    let red_s = |s: &str| term::fg_rgb_if(color, 248, 113, 113, s);
+    let yellow_s = |s: &str| term::fg_rgb_if(color, 251, 191, 36, s);
+    let blue_s = |s: &str| term::fg_rgb_if(color, 46, 168, 255, s);
+
     match outcome {
         Err(error) => {
             let msg = format!("{error:#}");
             let first = sanitize(msg.lines().next().unwrap_or("error"));
-            ui::red(&format!("· {}", ui::fit(&first, 32)))
+            let plain = format!("· {}", ui::fit(&first, 32));
+            let styled = red_s(&plain);
+            (plain, styled)
         }
         Ok(_) if name == "edit_file" => {
             let diff = changed_lines(
@@ -894,23 +1332,232 @@ fn short_summary(name: &str, input: &Value, outcome: &Result<String>) -> String 
             );
             let added = diff.iter().filter(|(s, _)| *s == '+').count();
             let removed = diff.iter().filter(|(s, _)| *s == '-').count();
-            format!(
+            let plain = format!("+{added} -{removed}");
+            let styled = format!(
                 "{} {}",
-                ui::green(&format!("+{added}")),
-                ui::red(&format!("-{removed}"))
-            )
+                green_s(&format!("+{added}")),
+                red_s(&format!("-{removed}"))
+            );
+            (plain, styled)
+        }
+        Ok(text) if name == "agents" => summarize_agents_short(
+            input, text, color, &dim_s, &green_s, &red_s, &yellow_s, &blue_s,
+        ),
+        Ok(text) if name == "spawn" => {
+            let plain = match extract_spawn_target(text, snapshot) {
+                Some(target) => format!("· started {target}"),
+                None => "· started".to_owned(),
+            };
+            let styled = green_s(&plain);
+            (plain, styled)
         }
         Ok(text) if name == "bash" => {
             let (body, status) = bash_status(text);
             let lines = body.lines().filter(|l| !l.trim().is_empty()).count();
-            let status = if status == "exit 0" {
-                ui::green(&status)
+            let plain = format!("· {status} · {}", count(lines));
+            let status_styled = if status == "exit 0" {
+                green_s(&status)
             } else {
-                ui::red(&status)
+                red_s(&status)
             };
-            format!("· {status} {}", ui::dim(&format!("· {}", count(lines))))
+            let styled = format!(
+                "{} {status_styled} {}",
+                dim_s("·"),
+                dim_s(&format!("· {}", count(lines)))
+            );
+            (plain, styled)
         }
-        Ok(text) => ui::dim(&format!("· {}", count(text.lines().count()))),
+        Ok(text) => {
+            let plain = format!("· {}", count(text.lines().count()));
+            let styled = dim_s(&plain);
+            (plain, styled)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn summarize_agents_short(
+    input: &Value,
+    text: &str,
+    color: bool,
+    dim_s: &dyn Fn(&str) -> String,
+    green_s: &dyn Fn(&str) -> String,
+    red_s: &dyn Fn(&str) -> String,
+    yellow_s: &dyn Fn(&str) -> String,
+    blue_s: &dyn Fn(&str) -> String,
+) -> (String, String) {
+    match agent_action(input) {
+        "list" => {
+            if let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(text) {
+                if rows.is_empty() {
+                    let p = "· no agents".to_owned();
+                    return (p.clone(), dim_s(&p));
+                }
+                let mut running = 0usize;
+                let mut needs = 0usize;
+                let mut done = 0usize;
+                let mut failed = 0usize;
+                for row in &rows {
+                    match row["state"].as_str().unwrap_or("") {
+                        "running" => running += 1,
+                        "needs-you" => needs += 1,
+                        "done" => done += 1,
+                        "failed" => failed += 1,
+                        _ => {}
+                    }
+                }
+                let mut bits = Vec::new();
+                if running > 0 {
+                    bits.push(format!("{running} running"));
+                }
+                if needs > 0 {
+                    bits.push(format!("{needs} needs-you"));
+                }
+                if done > 0 {
+                    bits.push(format!("{done} done"));
+                }
+                if failed > 0 {
+                    bits.push(format!("{failed} failed"));
+                }
+                let n = rows.len();
+                let noun = if n == 1 { "agent" } else { "agents" };
+                let p = if bits.is_empty() {
+                    format!("· {n} {noun}")
+                } else {
+                    format!("· {n} {noun} ({})", bits.join(", "))
+                };
+                return (p.clone(), dim_s(&p));
+            }
+            let p = format!("· {}", count(text.lines().count()));
+            (p.clone(), dim_s(&p))
+        }
+        "wait" | "report" => {
+            if let Ok(val) = serde_json::from_str::<Value>(text) {
+                let state = val["state"].as_str().unwrap_or("unknown");
+                let coding = val["coding"].as_bool().unwrap_or(false);
+                let report_lines = val["report"]
+                    .as_str()
+                    .map(|r| r.lines().filter(|l| !l.trim().is_empty()).count())
+                    .unwrap_or(0);
+                let mut suffix = String::new();
+                if coding {
+                    suffix.push_str(" · code");
+                }
+                if report_lines > 0 {
+                    suffix.push_str(&format!(" · {}", count(report_lines)));
+                }
+                let plain = format!("· {state}{suffix}");
+                let state_styled = match state {
+                    "done" => green_s(state),
+                    "running" => blue_s(state),
+                    "needs-you" => yellow_s(state),
+                    "failed" => red_s(state),
+                    _ => dim_s(state),
+                };
+                let styled = format!("{} {state_styled}{}", dim_s("·"), dim_s(&suffix));
+                return (plain, styled);
+            }
+            let p = format!("· {}", count(text.lines().count()));
+            (p.clone(), dim_s(&p))
+        }
+        "review" => {
+            if text.trim().eq_ignore_ascii_case("No pending changes") {
+                let p = "· no changes".to_owned();
+                return (p.clone(), dim_s(&p));
+            }
+            let (files, added, removed) = parse_review_stats(text);
+            if files > 0 || added > 0 || removed > 0 {
+                let file_part = if files > 0 {
+                    format!("{files} file{} ", if files == 1 { "" } else { "s" })
+                } else {
+                    String::new()
+                };
+                let plain = format!("· {file_part}+{added} -{removed}");
+                let styled = if color {
+                    format!(
+                        "{} {}{} {}",
+                        dim_s("·"),
+                        dim_s(&file_part),
+                        green_s(&format!("+{added}")),
+                        red_s(&format!("-{removed}"))
+                    )
+                } else {
+                    plain.clone()
+                };
+                return (plain, styled);
+            }
+            let p = "· patch ready".to_owned();
+            (p.clone(), dim_s(&p))
+        }
+        "apply" => {
+            let first = sanitize(text.lines().next().unwrap_or("applied"));
+            let short = first.split('.').next().unwrap_or(&first).trim();
+            let plain = format!("· {}", ui::fit(short, 28));
+            let styled = green_s(&plain);
+            (plain, styled)
+        }
+        "finish" => {
+            let plain = "· retired".to_owned();
+            let styled = green_s(&plain);
+            (plain, styled)
+        }
+        _ => {
+            let p = format!("· {}", count(text.lines().count()));
+            (p.clone(), dim_s(&p))
+        }
+    }
+}
+
+/// Human-readable plain text body for `agents` tool cards (no raw JSON / UUIDs).
+fn summarize_agents_plain_body(input: &Value, text: &str, _snapshot: &[Value]) -> String {
+    match agent_action(input) {
+        "list" => {
+            if let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(text) {
+                if rows.is_empty() {
+                    return "No active agents.".to_owned();
+                }
+                return rows
+                    .iter()
+                    .map(|row| {
+                        let name = sanitize(row["name"].as_str().unwrap_or("agent"));
+                        let state = sanitize(row["state"].as_str().unwrap_or("unknown"));
+                        let tag = if row["coding"].as_bool().unwrap_or(false) {
+                            " [code]"
+                        } else {
+                            ""
+                        };
+                        let cost = row["cost"].as_f64().unwrap_or(0.0);
+                        let cost_s = if cost > 0.0 {
+                            format!(" · {}", models::money(cost))
+                        } else {
+                            String::new()
+                        };
+                        let task = sanitize(row["task"].as_str().unwrap_or("")).replace('\n', " ");
+                        format!("@{name}{tag} · {state}{cost_s} · {task}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            text.to_owned()
+        }
+        "wait" | "report" => {
+            if let Ok(val) = serde_json::from_str::<Value>(text) {
+                let name = sanitize(val["name"].as_str().unwrap_or("agent"));
+                let state = sanitize(val["state"].as_str().unwrap_or("unknown"));
+                let coding = if val["coding"].as_bool().unwrap_or(false) {
+                    " [code]"
+                } else {
+                    ""
+                };
+                match val["report"].as_str().filter(|r| !r.trim().is_empty()) {
+                    Some(report) => format!("@{name}{coding} · {state}\n\n{report}"),
+                    None => format!("@{name}{coding} · {state} (no report yet)"),
+                }
+            } else {
+                text.to_owned()
+            }
+        }
+        _ => text.to_owned(),
     }
 }
 
@@ -929,29 +1576,42 @@ fn label(name: &str) -> &str {
     tools::find(name).map_or(name, |tool| tool.label)
 }
 
+#[cfg(test)]
 fn diff_preview(old: &str, new: &str) -> String {
-    let width = ui::width().saturating_sub(10);
+    diff_preview_with(old, new, ui::width(), ui::color())
+}
+
+fn diff_preview_with(old: &str, new: &str, total_width: usize, color: bool) -> String {
+    let width = total_width.saturating_sub(10).max(16);
+    let rail = if color {
+        term::fg_rgb_if(true, 52, 58, 72, "│")
+    } else {
+        "|".to_owned()
+    };
     let lines: Vec<String> = changed_lines(old, new)
         .into_iter()
         .map(|(sign, line)| {
             let text = format!("{sign} {}", ui::fit(&sanitize(line), width));
-            if sign == '-' {
-                ui::red(&text)
+            if !color {
+                text
+            } else if sign == '-' {
+                term::fg_rgb_if(true, 248, 113, 113, &text)
             } else {
-                ui::green(&text)
+                term::fg_rgb_if(true, 74, 222, 128, &text)
             }
         })
         .collect();
     let mut out: String = lines
         .iter()
         .take(PREVIEW_LINES)
-        .map(|line| format!("    {line}\n"))
+        .map(|line| format!("  {rail} {line}\n"))
         .collect();
     if lines.len() > PREVIEW_LINES {
         let hidden = lines.len() - PREVIEW_LINES;
+        let more = format!("… {hidden} more lines");
         out.push_str(&format!(
-            "    {}\n",
-            ui::dim(&format!("… {hidden} more lines"))
+            "  {rail} {}\n",
+            term::fg_rgb_if(color, 114, 124, 144, &more)
         ));
     }
     out
@@ -987,62 +1647,232 @@ fn changed_lines<'a>(old: &'a str, new: &'a str) -> Vec<(char, &'a str)> {
     out
 }
 
-/// `⎿ exit 0 · 12 lines` plus the tail of the output, or the error.
-fn summarize(name: &str, outcome: &Result<String>) -> String {
-    let branch = ui::dim("⎿");
-    let width = ui::width().saturating_sub(10);
+/// Expanded tool body: clean rail with multi-line errors, agent summaries, diffs, or command output.
+fn summarize_with(
+    name: &str,
+    input: &Value,
+    outcome: &Result<String>,
+    snapshot: &[Value],
+    total_width: usize,
+    color: bool,
+) -> String {
+    let width = total_width.saturating_sub(8).max(16);
+    let rail = if color {
+        term::fg_rgb_if(true, 52, 58, 72, "│")
+    } else {
+        "|".to_owned()
+    };
+    let err_rail = if color {
+        term::fg_rgb_if(true, 248, 113, 113, "│")
+    } else {
+        "!".to_owned()
+    };
     let text = match outcome {
         Err(error) => {
             let message = format!("{error:#}");
-            let first = sanitize(message.lines().next().unwrap_or(""));
-            return format!("    {branch} {}\n", ui::red(&ui::fit(&first, width)));
+            let lines: Vec<&str> = message.lines().filter(|l| !l.trim().is_empty()).collect();
+            if lines.is_empty() {
+                return format!(
+                    "  {err_rail} {}\n",
+                    term::fg_rgb_if(color, 248, 113, 113, "error")
+                );
+            }
+            let mut out = String::new();
+            for line in lines.iter().take(PREVIEW_LINES) {
+                let fitted = ui::fit(&sanitize(line), width);
+                out.push_str(&format!(
+                    "  {err_rail} {}\n",
+                    term::fg_rgb_if(color, 248, 113, 113, &fitted)
+                ));
+            }
+            if lines.len() > PREVIEW_LINES {
+                let more = format!("… {} more", count(lines.len() - PREVIEW_LINES));
+                out.push_str(&format!(
+                    "  {err_rail} {}\n",
+                    term::fg_rgb_if(color, 114, 124, 144, &more)
+                ));
+            }
+            return out;
         }
         Ok(text) => text,
     };
+
+    if name == "agents" {
+        return summarize_agents_body(input, text, snapshot, width, color, &rail);
+    }
+
+    if name == "spawn" {
+        let line = match extract_spawn_target(text, snapshot) {
+            Some(target) => format!("Started {target}"),
+            None => "Agent started".to_owned(),
+        };
+        return format!(
+            "  {rail} {}\n",
+            term::fg_rgb_if(color, 132, 142, 162, &ui::fit(&line, width))
+        );
+    }
+
     if name != "bash" {
-        // Expanded, a row shows what the tool returned (the collapsed row already gave the count).
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         if lines.is_empty() {
-            return format!("    {branch} {}\n", ui::dim("no output"));
+            return format!(
+                "  {rail} {}\n",
+                term::fg_rgb_if(color, 114, 124, 144, "no output")
+            );
         }
         let mut out = String::new();
-        for (i, line) in lines.iter().take(PREVIEW_LINES).enumerate() {
-            let lead = if i == 0 {
-                format!("    {branch} ")
-            } else {
-                "      ".to_owned()
-            };
+        for line in lines.iter().take(PREVIEW_LINES) {
             out.push_str(&format!(
-                "{lead}{}\n",
-                ui::dim(&ui::fit(&sanitize(line), width))
+                "  {rail} {}\n",
+                term::fg_rgb_if(color, 132, 142, 162, &ui::fit(&sanitize(line), width))
             ));
         }
         if lines.len() > PREVIEW_LINES {
+            let more = format!("… {} more", count(lines.len() - PREVIEW_LINES));
             out.push_str(&format!(
-                "      {}\n",
-                ui::dim(&format!("… {} more", count(lines.len() - PREVIEW_LINES)))
+                "  {rail} {}\n",
+                term::fg_rgb_if(color, 114, 124, 144, &more)
             ));
         }
         return out;
     }
+
     let (body, status) = bash_status(text);
     let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
-    let status = if status == "exit 0" {
-        ui::green(&status)
+    let status_styled = if status == "exit 0" {
+        term::fg_rgb_if(color, 74, 222, 128, &status)
     } else {
-        ui::red(&status)
+        term::fg_rgb_if(color, 248, 113, 113, &status)
     };
     let mut out = format!(
-        "    {branch} {status} {}\n",
-        ui::dim(&format!("· {}", count(lines.len())))
+        "  {rail} {status_styled} {}\n",
+        term::fg_rgb_if(color, 114, 124, 144, &format!("· {}", count(lines.len())))
     );
-    for line in &lines[lines.len().saturating_sub(PREVIEW_LINES / 2)..] {
+    let tail_max = PREVIEW_LINES / 2;
+    let start = lines.len().saturating_sub(tail_max);
+    if start > 0 {
+        let skipped = format!("… {start} earlier lines");
         out.push_str(&format!(
-            "      {}\n",
-            ui::dim(&ui::fit(&sanitize(line), width))
+            "  {rail} {}\n",
+            term::fg_rgb_if(color, 104, 114, 132, &skipped)
+        ));
+    }
+    for line in &lines[start..] {
+        out.push_str(&format!(
+            "  {rail} {}\n",
+            term::fg_rgb_if(color, 132, 142, 162, &ui::fit(&sanitize(line), width))
         ));
     }
     out
+}
+
+fn summarize_agents_body(
+    input: &Value,
+    text: &str,
+    snapshot: &[Value],
+    width: usize,
+    color: bool,
+    rail: &str,
+) -> String {
+    match agent_action(input) {
+        "list" => {
+            let plain = summarize_agents_plain_body(input, text, snapshot);
+            let mut out = String::new();
+            for line in plain.lines().take(PREVIEW_LINES) {
+                out.push_str(&format!(
+                    "  {rail} {}\n",
+                    term::fg_rgb_if(color, 148, 158, 178, &ui::fit(line, width))
+                ));
+            }
+            out
+        }
+        "wait" | "report" => {
+            if let Ok(val) = serde_json::from_str::<Value>(text) {
+                let name = sanitize(val["name"].as_str().unwrap_or("agent"));
+                let state = sanitize(val["state"].as_str().unwrap_or("unknown"));
+                let coding = if val["coding"].as_bool().unwrap_or(false) {
+                    " [code]"
+                } else {
+                    ""
+                };
+                if let Some(report) = val["report"].as_str().filter(|r| !r.trim().is_empty()) {
+                    let lines: Vec<&str> =
+                        report.lines().filter(|l| !l.trim().is_empty()).collect();
+                    let mut out = String::new();
+                    for line in lines.iter().take(PREVIEW_LINES) {
+                        out.push_str(&format!(
+                            "  {rail} {}\n",
+                            term::fg_rgb_if(color, 148, 158, 178, &ui::fit(&sanitize(line), width))
+                        ));
+                    }
+                    if lines.len() > PREVIEW_LINES {
+                        let more = format!("… {} more", count(lines.len() - PREVIEW_LINES));
+                        out.push_str(&format!(
+                            "  {rail} {}\n",
+                            term::fg_rgb_if(color, 114, 124, 144, &more)
+                        ));
+                    }
+                    return out;
+                }
+                let line = format!("@{name}{coding} · {state} (no report yet)");
+                return format!(
+                    "  {rail} {}\n",
+                    term::fg_rgb_if(color, 132, 142, 162, &ui::fit(&line, width))
+                );
+            }
+            format!(
+                "  {rail} {}\n",
+                term::fg_rgb_if(color, 132, 142, 162, &ui::fit(&sanitize(text), width))
+            )
+        }
+        "review" => {
+            if text.trim().eq_ignore_ascii_case("No pending changes") {
+                return format!(
+                    "  {rail} {}\n",
+                    term::fg_rgb_if(color, 114, 124, 144, "no pending changes")
+                );
+            }
+            let diff_lines: Vec<&str> = text
+                .lines()
+                .filter(|l| {
+                    !l.starts_with("review:")
+                        && !l.starts_with("Untrusted file changes:")
+                        && !l.trim().is_empty()
+                })
+                .collect();
+            let mut out = String::new();
+            for line in diff_lines.iter().take(PREVIEW_LINES) {
+                let fitted = ui::fit(&sanitize(line), width);
+                let styled = if !color {
+                    fitted
+                } else if line.starts_with('+') && !line.starts_with("+++") {
+                    term::fg_rgb_if(true, 74, 222, 128, &fitted)
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    term::fg_rgb_if(true, 248, 113, 113, &fitted)
+                } else if line.starts_with("@@") {
+                    term::fg_rgb_if(true, 103, 210, 232, &fitted)
+                } else {
+                    term::fg_rgb_if(true, 148, 158, 178, &fitted)
+                };
+                out.push_str(&format!("  {rail} {styled}\n"));
+            }
+            if diff_lines.len() > PREVIEW_LINES {
+                let more = format!("… {} more lines", diff_lines.len() - PREVIEW_LINES);
+                out.push_str(&format!(
+                    "  {rail} {}\n",
+                    term::fg_rgb_if(color, 114, 124, 144, &more)
+                ));
+            }
+            out
+        }
+        _ => {
+            let line = sanitize(text.lines().next().unwrap_or(text));
+            format!(
+                "  {rail} {}\n",
+                term::fg_rgb_if(color, 148, 158, 178, &ui::fit(&line, width))
+            )
+        }
+    }
 }
 
 fn count(lines: usize) -> String {
@@ -1151,6 +1981,194 @@ mod tests {
         assert_eq!(
             extract_bash_writes(cmd),
             vec!["/tmp/p/data.csv", "/tmp/p/src/main.rs"]
+        );
+    }
+
+    #[test]
+    fn agents_tool_summarizes_all_actions_without_raw_json_or_uuids() {
+        let uuid = "123e4567-e89b-12d3-a456-426614174000";
+        let snap = vec![json!({
+            "id": uuid,
+            "name": "mint",
+            "state": "done",
+            "coding": true,
+            "cost": 0.015,
+            "task": "add parser tests"
+        })];
+
+        // list
+        let list_out = Ok(serde_json::to_string(&snap).unwrap());
+        let (collapsed, expanded, open) = super::format_tool_row(
+            "c1",
+            "agents",
+            &json!({"action": "list"}),
+            &list_out,
+            &[],
+            &snap,
+            80,
+            false,
+            false,
+            false,
+        );
+        assert!(!open);
+        assert!(
+            collapsed.contains("list") && collapsed.contains("1 agent (1 done)"),
+            "{collapsed}"
+        );
+        assert!(
+            expanded.contains("@mint [code]") && expanded.contains("add parser tests"),
+            "{expanded}"
+        );
+        assert!(
+            !expanded.contains(uuid) && !expanded.contains("[{"),
+            "{expanded}"
+        );
+
+        // wait / report
+        let report_out = Ok(json!({
+            "name": "mint",
+            "state": "done",
+            "coding": true,
+            "report": "Added 3 parser tests.\nAll passing."
+        })
+        .to_string());
+        let (collapsed, expanded, _) = super::format_tool_row(
+            "c2",
+            "agents",
+            &json!({"action": "wait", "id": uuid}),
+            &report_out,
+            &[],
+            &snap,
+            80,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            collapsed.contains("wait @mint") && collapsed.contains("done · code · 2 lines"),
+            "{collapsed}"
+        );
+        assert!(!collapsed.contains(uuid), "{collapsed}");
+        assert!(
+            expanded.contains("Added 3 parser tests.") && !expanded.contains("\"report\""),
+            "{expanded}"
+        );
+
+        // review
+        let review_out = Ok(
+            "review: rev-abc\nUntrusted file changes:\n1. src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"
+                .into(),
+        );
+        let (collapsed, expanded, _) = super::format_tool_row(
+            "c3",
+            "agents",
+            &json!({"action": "review", "id": uuid}),
+            &review_out,
+            &[],
+            &snap,
+            80,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            collapsed.contains("review @mint") && collapsed.contains("1 file +1 -1"),
+            "{collapsed}"
+        );
+        assert!(
+            !expanded.contains("review: rev-abc") && expanded.contains("+new"),
+            "{expanded}"
+        );
+
+        // apply
+        let apply_out =
+            Ok("Applied 1 file(s) unstaged. Verify in the parent before finishing.".into());
+        let (collapsed, _, _) = super::format_tool_row(
+            "c4",
+            "agents",
+            &json!({"action": "apply", "id": uuid, "review": "rev-abc", "files": "1"}),
+            &apply_out,
+            &[],
+            &snap,
+            80,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            collapsed.contains("apply @mint (1)")
+                && collapsed.contains("Applied 1 file(s) unstaged"),
+            "{collapsed}"
+        );
+        assert!(!collapsed.contains(uuid), "{collapsed}");
+
+        // finish
+        let finish_out = Ok("Finished @mint".into());
+        let (collapsed, _, _) = super::format_tool_row(
+            "c5",
+            "agents",
+            &json!({"action": "finish", "id": uuid}),
+            &finish_out,
+            &[],
+            &snap,
+            80,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            collapsed.contains("finish @mint") && collapsed.contains("retired"),
+            "{collapsed}"
+        );
+        assert!(!collapsed.contains(uuid), "{collapsed}");
+
+        // busy label
+        assert_eq!(
+            super::busy_tool_label("agents", &json!({"action": "wait", "id": uuid}), &snap),
+            "Waiting on @mint"
+        );
+    }
+
+    #[test]
+    fn errors_auto_expand_with_multiline_details_and_preserve_xctx_links() {
+        let err: anyhow::Result<String> = Err(anyhow::anyhow!("command failed\nline two detail"));
+        let (collapsed, expanded, open) = super::format_tool_row(
+            "c9",
+            "bash",
+            &json!({"command": "cargo test"}),
+            &err,
+            &[],
+            &[],
+            60,
+            false,
+            true,
+            false,
+        );
+        assert!(open, "errors should auto-expand");
+        assert!(collapsed.contains("xctx://card/c9"), "{collapsed}");
+        assert!(
+            expanded.contains("command failed") && expanded.contains("line two detail"),
+            "{expanded}"
+        );
+    }
+
+    #[test]
+    fn thinking_block_and_turn_footer_support_plain_fallback_and_narrow_width() {
+        let (meta, collapsed, expanded) =
+            super::format_thinking_block("c1", "first thought\nsecond thought", 40, false).unwrap();
+        assert_eq!(meta, "2 lines");
+        assert!(!collapsed.contains("\x1b[") && !expanded.contains("\x1b["));
+        assert!(collapsed.contains("▸ Thinking · 2 lines"), "{collapsed}");
+        assert!(expanded.contains("| first thought"), "{expanded}");
+
+        let footer = super::format_turn_footer(65.0, 2, " · 1k in", 60, false);
+        assert!(!footer.contains("\x1b["));
+        assert!(footer.contains("1m 05s · 2 tools · 1k in"), "{footer}");
+
+        let interrupted = super::format_interrupted_footer(4.2, 1, "RETRY", 60, false);
+        assert!(
+            interrupted.contains("■ Interrupted · 4.2s · 1 tool  RETRY"),
+            "{interrupted}"
         );
     }
 }

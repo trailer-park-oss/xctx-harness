@@ -120,44 +120,86 @@ impl Checkout {
         Ok(pending)
     }
 
-    pub fn review(&mut self, agent: &str, apply: Option<(&str, &str)>) -> Result<String> {
-        let patch = self.pending()?;
+    pub fn has_pending(&self) -> Result<bool> {
+        Ok(!self.pending()?.is_empty())
+    }
+
+    pub fn handoff(&mut self, apply: Option<(&str, &str)>) -> Result<String> {
         if let Some((token, selection)) = apply {
-            ensure!(
-                self.review
-                    .as_ref()
-                    .is_some_and(|(key, reviewed)| key == token && reviewed == &patch),
-                "missing or stale review; run /agents diff {agent}"
-            );
-            let files = files(&patch)?;
-            let mut selected = vec![selection == "all"; files.len()];
-            if selection != "all" {
-                for n in selection.split(',') {
-                    let i = n
-                        .parse::<usize>()
-                        .context("expected comma-separated file numbers")?;
-                    ensure!((1..=files.len()).contains(&i), "invalid file number {i}");
-                    selected[i - 1] = true;
-                }
-            }
-            let chosen: Vec<_> = files
-                .into_iter()
-                .zip(selected)
-                .filter_map(|(file, take)| take.then_some(file))
-                .collect();
-            apply_files(&self.root, &chosen)?;
-            self.applied.extend(chosen.iter().map(|s| s.to_string()));
-            self.review = None;
+            let count = self.apply(token, selection)?;
             return Ok(format!(
-                "Applied {} file(s) to the working tree · /agents diff {agent} to review remaining edits",
-                chosen.len()
+                "Applied {count} file(s) unstaged. Verify in the parent before finishing."
             ));
         }
+        let patch = self.pending()?;
+        ensure!(
+            patch.len() <= 100_000,
+            "patch too large for one model review; use /agents diff for manual review"
+        );
+        let mut text = String::new();
+        for (index, file) in files(&patch)?.into_iter().enumerate() {
+            text.push_str(&format!("[{}] ", index + 1));
+            text.push_str(file);
+        }
+        if text.is_empty() {
+            return Ok("No pending changes".into());
+        }
+        let key = self.record(patch);
+        Ok(format!("review: {key}\nUntrusted file changes:\n{text}"))
+    }
+
+    fn record(&mut self, patch: String) -> String {
+        let key = Uuid::new_v4().simple().to_string()[..8].to_owned();
+        self.review = Some((key.clone(), patch));
+        key
+    }
+
+    fn apply(&mut self, token: &str, selection: &str) -> Result<usize> {
+        let patch = self.pending()?;
+        self.apply_reviewed(&patch, token, selection)
+    }
+
+    fn apply_reviewed(&mut self, patch: &str, token: &str, selection: &str) -> Result<usize> {
+        ensure!(
+            self.review
+                .as_ref()
+                .is_some_and(|(key, reviewed)| key == token && reviewed == patch),
+            "missing or stale review; review the current diff first"
+        );
+        let files = files(patch)?;
+        let mut selected = vec![selection == "all"; files.len()];
+        if selection != "all" {
+            for n in selection.split(',') {
+                let i = n
+                    .parse::<usize>()
+                    .context("expected comma-separated file numbers")?;
+                ensure!((1..=files.len()).contains(&i), "invalid file number {i}");
+                selected[i - 1] = true;
+            }
+        }
+        let chosen: Vec<_> = files
+            .into_iter()
+            .zip(selected)
+            .filter_map(|(file, take)| take.then_some(file))
+            .collect();
+        apply_files(&self.root, &chosen)?;
+        self.applied.extend(chosen.iter().map(|s| s.to_string()));
+        self.review = None;
+        Ok(chosen.len())
+    }
+
+    pub fn review(&mut self, agent: &str, apply: Option<(&str, &str)>) -> Result<String> {
+        if let Some((token, selection)) = apply {
+            let count = self.apply(token, selection)?;
+            return Ok(format!(
+                "Applied {count} file(s) to the working tree · /agents diff {agent} to review remaining edits"
+            ));
+        }
+        let patch = self.pending()?;
         if patch.is_empty() {
             self.review = None;
             return Ok(format!("No pending changes · {}", self.path.display()));
         }
-        let key = Uuid::new_v4().simple().to_string()[..8].to_owned();
         let mut display = String::new();
         for (i, file) in files(&patch)?.into_iter().enumerate() {
             for line in file.lines() {
@@ -185,10 +227,10 @@ impl Checkout {
             }
         }
         crate::term::note(&display);
+        let key = self.record(patch);
         let hint = format!(
             "Apply: /agents apply {agent} {key} all  ·  replace all with file numbers, e.g. 1,3"
         );
-        self.review = Some((key, patch));
         Ok(hint)
     }
 }
@@ -265,6 +307,32 @@ mod tests {
             assert!(create(path).is_err());
         }
         assert_eq!(fs::read_to_string(root.join("src/a")).unwrap(), "first");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn agent_cannot_apply_stale_or_unselected_changes() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        let mut work = Checkout {
+            path: root.clone(),
+            root: root.clone(),
+            name: String::new(),
+            review: None,
+            applied: Vec::new(),
+        };
+        let patch = "diff --git a/a b/a\nnew file mode 100644\n--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+first\ndiff --git a/b b/b\nnew file mode 100644\n--- /dev/null\n+++ b/b\n@@ -0,0 +1 @@\n+second\n";
+        let key = work.record(patch.to_owned());
+        assert!(
+            work.apply_reviewed(&patch.replace("first", "later"), &key, "all")
+                .is_err()
+        );
+        assert!(work.apply_reviewed(patch, &key, "2,3").is_err());
+        assert!(!root.join("b").exists());
+        assert_eq!(work.apply_reviewed(patch, &key, "2").unwrap(), 1);
+        assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "second\n");
+        assert!(work.apply_reviewed(patch, &key, "1").is_err());
+        assert!(!root.join("a").exists());
         fs::remove_dir_all(root).unwrap();
     }
 

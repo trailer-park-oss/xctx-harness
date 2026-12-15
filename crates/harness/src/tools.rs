@@ -76,10 +76,11 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "spawn",
         label: "Spawn",
-        description: "Start a persistent terminal for requested background work. Read-only by default. Set coding=true for delegated edits in an isolated checkout of the project root. Only the user can apply the diff. Provide a self-contained task, optional research folder and USD budget (default 1). Returns an id, not an answer.",
+        description: "Start an agent. Batch independent spawn calls in one reply. Returns id and collects its report and coding diff before your next step. Set background=true only for launch-only requests. Read-only by default. Use coding=true for edits in an isolated checkout at the project root. Review and apply requested edits with agents. Optional research folder and USD budget (default 1).",
         args: &[
             ("task", "string"),
             ("coding", "boolean"),
+            ("background", "boolean"),
             ("folder", "string?"),
             ("budget", "number"),
         ],
@@ -89,13 +90,15 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "agents",
         label: "Agents",
-        description: "List agent terminals or get a completed agent's answer by id. Do not poll repeatedly.",
-        args: &[("id", "string?")],
-        shown: "id",
-        run: |_, input| match input["id"].as_str() {
-            Some(id) => crate::agents::answer(id),
-            None => Ok(serde_json::to_string(&crate::agents::snapshot())?),
-        },
+        description: "Manage delegated work. list shows current cards. Other actions need an id. wait blocks up to 60 seconds for a report, question or failure; report reads immediately. review returns the numbered coding patch and review key. apply requires that key in review plus files ('all' or '1,3'); applies reviewed edits unstaged. finish retires a collected completed agent only when no edits are pending. Never apply unrequested changes.",
+        args: &[
+            ("action", "string?"),
+            ("id", "string?"),
+            ("review", "string?"),
+            ("files", "string?"),
+        ],
+        shown: "action",
+        run: |ctx, input| crate::agents::manage(input, ctx.cancel),
     },
     Tool {
         name: "edit_file",

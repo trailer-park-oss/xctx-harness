@@ -1232,15 +1232,15 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
         buf.push_str("\r\n");
         rows += 1;
     }
-    if !in_xctx() {
-        for agent in &state.agents {
-            buf.push_str(&ui::accent(&ui::fit(
-                &format!("  ├ {}", crate::deck::summary(agent)),
-                line_cols,
-            )));
+    if !in_xctx() && !state.agents.is_empty() {
+        for row in format_plain_agents(&state.agents, state.frame, line_cols, color_on()) {
+            buf.push_str(&row);
             buf.push_str("\x1b[0m\r\n");
             rows += 1;
         }
+        buf.push_str(&hairline(line_cols));
+        buf.push_str("\r\n");
+        rows += 1;
     }
     if !state.pending.is_empty() {
         buf.push_str(&state.pending);
@@ -1282,37 +1282,8 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
         );
     }
     if let Some(thinking) = &state.thinking {
-        let lines: Vec<&str> = thinking.lines().filter(|l| !l.trim().is_empty()).collect();
-        let count = lines.len();
-        let meta = format!("{count} line{}", if count == 1 { "" } else { "s" });
-        let header = format!(
-            "{} {} {}",
-            fg_rgb(108, 118, 138, "▾"),
-            fg_rgb(156, 163, 176, "Thinking"),
-            fg_rgb(104, 114, 132, &format!("· {meta}"))
-        );
-        line(buf, format!("  {}", action_link("xctx://toggle", &header)));
-        let max_show = 12;
-        let start = lines.len().saturating_sub(max_show);
-        if start > 0 {
-            line(
-                buf,
-                format!(
-                    "  {} {}",
-                    fg_rgb(52, 58, 72, "│"),
-                    fg_rgb(104, 114, 132, &format!("… {start} earlier lines"))
-                ),
-            );
-        }
-        for tline in &lines[start..] {
-            line(
-                buf,
-                format!(
-                    "  {} {}",
-                    fg_rgb(52, 58, 72, "│"),
-                    fg_rgb(132, 142, 162, &ui::fit(tline, line_cols.saturating_sub(4)))
-                ),
-            );
+        for row in format_live_thinking(thinking, state.expanded, line_cols, color_on()) {
+            line(buf, row);
         }
     }
     if let Some((label, since)) = &state.busy {
@@ -1484,55 +1455,353 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
 }
 
 fn color_on() -> bool {
-    std::env::var_os("NO_COLOR").is_none()
+    ui::color()
 }
 
-pub(crate) fn fg_rgb(r: u8, g: u8, b: u8, text: &str) -> String {
-    if color_on() {
+pub(crate) fn fg_rgb_if(color: bool, r: u8, g: u8, b: u8, text: &str) -> String {
+    if color {
         format!("\x1b[38;2;{r};{g};{b}m{text}\x1b[0m")
     } else {
         text.to_owned()
     }
 }
 
+pub(crate) fn fg_rgb(r: u8, g: u8, b: u8, text: &str) -> String {
+    fg_rgb_if(color_on(), r, g, b, text)
+}
+
 pub(crate) fn hairline(cols: usize) -> String {
     fg_rgb(52, 58, 72, &"─".repeat(cols))
 }
 
-/// Format a user prompt as a crisp left-railed slab block aligned with the transcript.
-pub(crate) fn format_user_turn(text: &str, badges: &[String]) -> String {
-    let width = ui::width().saturating_sub(4).max(20);
-    let mut out = String::from("\n");
-    let rail = fg_rgb(46, 168, 255, "┃");
-    if !badges.is_empty() {
-        let joined = badges.join("  ");
-        out.push_str(&format!("  {rail} {}\n", fg_rgb(103, 210, 232, &joined)));
+fn clean_inline(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Word-wraps `text` into lines of at most `max_cols` display columns without adding trailing spaces.
+pub(crate) fn wrap_plain(text: &str, max_cols: usize) -> Vec<String> {
+    let max_cols = max_cols.max(8);
+    let mut lines = Vec::new();
+    for raw in text.split('\n') {
+        if raw.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut used = 0usize;
+        for word in raw.split_whitespace() {
+            let w = ui::display_width(word);
+            if !current.is_empty() && used + 1 + w > max_cols {
+                lines.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            if !current.is_empty() {
+                current.push(' ');
+                used += 1;
+            }
+            if w <= max_cols {
+                current.push_str(word);
+                used += w;
+            } else {
+                // Long unbroken token (URL/path): split across lines cleanly.
+                for ch in word.chars() {
+                    let cw = ui::display_width(&ch.to_string()).max(1);
+                    if used + cw > max_cols && !current.is_empty() {
+                        lines.push(std::mem::take(&mut current));
+                        used = 0;
+                    }
+                    current.push(ch);
+                    used += cw;
+                }
+            }
+        }
+        if !current.is_empty() || raw.chars().all(char::is_whitespace) {
+            lines.push(current);
+        }
     }
-    // In xctx the first line ends in an "Edit" link that puts the prompt back in the composer.
+    lines
+}
+
+/// Compact live thinking strip: single-line summary when collapsed (default), rail preview when expanded.
+fn format_live_thinking(thinking: &str, expanded: bool, cols: usize, color: bool) -> Vec<String> {
+    let lines: Vec<&str> = thinking
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let count = lines.len();
+    let meta = format!("{count} line{}", if count == 1 { "" } else { "s" });
+    let link = |label: String| {
+        if in_xctx() {
+            action_link("xctx://toggle", &label)
+        } else {
+            label
+        }
+    };
+    if !expanded {
+        let latest = lines.last().copied().unwrap_or("");
+        let prefix = format!("▸ Thinking · {meta}");
+        let budget = cols.saturating_sub(ui::display_width(&prefix) + 6);
+        let tail = if !latest.is_empty() && budget >= 8 {
+            format!(" · {}", ui::fit(&clean_inline(latest), budget))
+        } else {
+            String::new()
+        };
+        let label = if color {
+            format!(
+                "{} {} {}{}",
+                fg_rgb_if(true, 108, 118, 138, "▸"),
+                fg_rgb_if(true, 156, 163, 176, "Thinking"),
+                fg_rgb_if(true, 104, 114, 132, &format!("· {meta}")),
+                fg_rgb_if(true, 104, 114, 132, &tail),
+            )
+        } else {
+            format!("{prefix}{tail}")
+        };
+        return vec![format!("  {}", link(label))];
+    }
+
+    let mut out = Vec::new();
+    let header = if color {
+        format!(
+            "{} {} {}",
+            fg_rgb_if(true, 108, 118, 138, "▾"),
+            fg_rgb_if(true, 156, 163, 176, "Thinking"),
+            fg_rgb_if(true, 104, 114, 132, &format!("· {meta}")),
+        )
+    } else {
+        format!("▾ Thinking · {meta}")
+    };
+    out.push(format!("  {}", link(header)));
+    let max_show = 10;
+    let start = lines.len().saturating_sub(max_show);
+    let rail = if color {
+        fg_rgb_if(true, 52, 58, 72, "│")
+    } else {
+        "|".to_owned()
+    };
+    if start > 0 {
+        let earlier = format!("… {start} earlier lines");
+        let earlier = if color {
+            fg_rgb_if(true, 104, 114, 132, &earlier)
+        } else {
+            earlier
+        };
+        out.push(format!("  {rail} {earlier}"));
+    }
+    let body_w = cols.saturating_sub(5).max(12);
+    for tline in &lines[start..] {
+        let fitted = ui::fit(&clean_inline(tline), body_w);
+        let fitted = if color {
+            fg_rgb_if(true, 132, 142, 162, &fitted)
+        } else {
+            fitted
+        };
+        out.push(format!("  {rail} {fitted}"));
+    }
+    out
+}
+
+/// Compact live Deck status strip for plain (non-xctx) terminals.
+fn format_plain_agents(
+    agents: &[serde_json::Value],
+    frame: usize,
+    cols: usize,
+    color: bool,
+) -> Vec<String> {
+    if agents.is_empty() {
+        return Vec::new();
+    }
+    let mut running = 0usize;
+    let mut needs_you = 0usize;
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    for row in agents {
+        match row["state"].as_str().unwrap_or("") {
+            "running" => running += 1,
+            "needs-you" => needs_you += 1,
+            "done" => done += 1,
+            "failed" => failed += 1,
+            _ => {}
+        }
+    }
+    let mut counts = Vec::new();
+    if running > 0 {
+        counts.push(format!("{running} running"));
+    }
+    if needs_you > 0 {
+        counts.push(format!("{needs_you} needs-you"));
+    }
+    if done > 0 {
+        counts.push(format!("{done} done"));
+    }
+    if failed > 0 {
+        counts.push(format!("{failed} failed"));
+    }
+    let total = agents.len();
+    let noun = if total == 1 { "agent" } else { "agents" };
+    let mut title = format!("Deck · {total} {noun}");
+    if !counts.is_empty() {
+        title.push_str(&format!(" ({})", counts.join(", ")));
+    }
+    let hint = " · @name · /agents";
+    let header_plain = if ui::display_width(&title) + ui::display_width(hint) + 2 <= cols {
+        format!("{title}{hint}")
+    } else {
+        ui::fit(&title, cols.saturating_sub(2).max(10))
+    };
+    let mut out = Vec::with_capacity(agents.len() + 1);
+    out.push(format!(
+        "  {}",
+        fg_rgb_if(color, 120, 128, 148, &header_plain)
+    ));
+
+    for row in agents {
+        let name = clean_inline(row["name"].as_str().unwrap_or("agent"));
+        let state = row["state"].as_str().unwrap_or("running");
+        let coding = row["coding"].as_bool().unwrap_or(false);
+        let cost = row["cost"].as_f64().unwrap_or(0.0);
+        let task = clean_inline(row["task"].as_str().unwrap_or(""));
+
+        let (glyph, rgb) = match state {
+            "running" => (
+                if color {
+                    ui::SPINNER[frame % ui::SPINNER.len()]
+                } else {
+                    "*"
+                },
+                (46, 168, 255),
+            ),
+            "needs-you" => (if color { "▲" } else { "!" }, (251, 191, 36)),
+            "done" => (if color { "✓" } else { "+" }, (74, 222, 128)),
+            "failed" => (if color { "✗" } else { "x" }, (248, 113, 113)),
+            _ => (if color { "■" } else { "-" }, (120, 128, 148)),
+        };
+
+        let tag = if coding { " [code]" } else { "" };
+        let cost_str = if cost > 0.0 {
+            format!(" {}", models::money(cost))
+        } else {
+            String::new()
+        };
+        let head_plain = format!("  {glyph} @{name}{tag}  {state}{cost_str}");
+        let head_w = ui::display_width(&head_plain);
+
+        if head_w >= cols {
+            let compact = ui::fit(&format!("  {glyph} @{name}{tag} {state}"), cols);
+            out.push(fg_rgb_if(color, rgb.0, rgb.1, rgb.2, &compact));
+            continue;
+        }
+
+        let task_budget = cols.saturating_sub(head_w + 2);
+        let task_shown = if !task.is_empty() && task_budget >= 6 {
+            format!("  {}", ui::fit(&task, task_budget))
+        } else {
+            String::new()
+        };
+
+        if color {
+            let name_styled = format!("\x1b[1;38;2;226;232;240m@{name}\x1b[0m");
+            let tag_styled = if coding {
+                format!(" {}", fg_rgb_if(true, 167, 139, 250, "[code]"))
+            } else {
+                String::new()
+            };
+            let cost_styled = if cost > 0.0 {
+                format!(" {}", fg_rgb_if(true, 104, 114, 132, &models::money(cost)))
+            } else {
+                String::new()
+            };
+            let task_styled = if task_shown.is_empty() {
+                String::new()
+            } else {
+                fg_rgb_if(true, 148, 158, 178, &task_shown)
+            };
+            out.push(format!(
+                "  {} {name_styled}{tag_styled}  {}{cost_styled}{task_styled}",
+                fg_rgb_if(true, rgb.0, rgb.1, rgb.2, glyph),
+                fg_rgb_if(true, rgb.0, rgb.1, rgb.2, state),
+            ));
+        } else {
+            out.push(format!("{head_plain}{task_shown}"));
+        }
+    }
+    out
+}
+
+/// Format a user prompt as a crisp left-railed block aligned with the transcript.
+/// Wraps to terminal width without trailing padding spaces so copy-paste stays clean.
+pub(crate) fn format_user_turn(text: &str, badges: &[String]) -> String {
     let edit = (in_xctx() && !text.trim().is_empty()).then(|| {
         let mut prompts = PROMPTS.lock().unwrap_or_else(|p| p.into_inner());
         prompts.push(text.to_owned());
         harness_link(
             &format!("edit\x1f{}", prompts.len() - 1),
-            "\x1b[22;38;2;120;128;148m↺ Edit",
+            &fg_rgb(120, 128, 148, "↺ Edit"),
         )
     });
-    for (i, raw) in text.lines().enumerate() {
-        if color_on() {
-            let link = edit.as_ref().filter(|_| i == 0);
-            let tail = if link.is_some() { 7 } else { 0 };
-            let pad = width.saturating_sub(ui::display_width(raw) + 2 + tail);
-            out.push_str(&format!(
-                "  \x1b[48;2;28;32;41m\x1b[38;2;46;168;255m┃\x1b[0m\x1b[48;2;28;32;41m\x1b[1;38;2;232;236;244m {raw}{}{}\x1b[0m\n",
-                " ".repeat(pad.min(width)),
-                link.map_or_else(String::new, |l| format!("{l} "))
-            ));
-        } else {
-            out.push_str(&format!("  | {raw}\n"));
-        }
-    }
+    format_user_turn_with(text, badges, ui::width(), color_on(), edit.as_deref())
+}
+
+fn format_user_turn_with(
+    text: &str,
+    badges: &[String],
+    width: usize,
+    color: bool,
+    edit_link: Option<&str>,
+) -> String {
     if text.is_empty() && badges.is_empty() {
         return String::new();
+    }
+    let content_w = width.saturating_sub(6).max(16);
+    let mut out = String::from("\n");
+    let rail = if color {
+        fg_rgb_if(true, 46, 168, 255, "┃")
+    } else {
+        ">".to_owned()
+    };
+    if !badges.is_empty() {
+        let joined = ui::fit(&badges.join("  "), content_w);
+        if color {
+            out.push_str(&format!(
+                "  {rail} {}\n",
+                fg_rgb_if(true, 103, 210, 232, &joined)
+            ));
+        } else {
+            out.push_str(&format!("  | {joined}\n"));
+        }
+    }
+    let wrapped = if text.is_empty() {
+        Vec::new()
+    } else {
+        wrap_plain(text, content_w)
+    };
+    let mut edit_placed = false;
+    for (i, line) in wrapped.iter().enumerate() {
+        let suffix = if i == 0
+            && let Some(link) = edit_link
+            && ui::display_width(line) + 9 <= content_w
+        {
+            edit_placed = true;
+            format!("  {link}")
+        } else {
+            String::new()
+        };
+        if color {
+            out.push_str(&format!(
+                "  {rail} \x1b[1;38;2;236;240;248m{line}\x1b[0m{suffix}\n"
+            ));
+        } else {
+            out.push_str(&format!("  {rail} {line}{suffix}\n"));
+        }
+    }
+    if !edit_placed && let Some(link) = edit_link {
+        out.push_str(&format!("  {rail} {link}\n"));
     }
     out
 }
@@ -1837,15 +2106,8 @@ fn read_keys(term: &'static Term, tx: mpsc::Sender<Submit>) {
                 }
                 Ok(Event::Paste(text)) => {
                     if let Some(message) = text.strip_prefix("__xctx_agent__:") {
-                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(message)
-                            && let (Some(action), Some(id)) =
-                                (value["action"].as_str(), value["id"].as_str())
-                            && matches!(action, "merge" | "stop" | "discard")
-                            && uuid::Uuid::parse_str(id).is_ok()
-                        {
-                            crate::repl::agent_notice(crate::deck::command(&format!(
-                                "{action} {id}"
-                            )));
+                        if let Some(cmd) = parse_xctx_agent_paste(message) {
+                            crate::repl::agent_notice(crate::deck::command(&cmd));
                         }
                         continue;
                     }
@@ -1906,20 +2168,33 @@ fn read_keys(term: &'static Term, tx: mpsc::Sender<Submit>) {
                 Err(_) => return,
             },
             Ok(false) => {
-                let busy = {
+                let animate = {
                     let mut state = lock(term);
                     state.frame += 1;
                     state.busy.is_some()
+                        || (!in_xctx()
+                            && state
+                                .agents
+                                .iter()
+                                .any(|a| a["state"].as_str() == Some("running")))
                 };
                 poll_widgets(term);
                 poll_agents(term);
-                if busy {
+                if animate {
                     redraw(term, "");
                 }
             }
             Err(_) => return,
         }
     }
+}
+
+/// Parses `__xctx_agent__:` paste payloads. Only `stop` with a valid UUID is accepted.
+fn parse_xctx_agent_paste(message: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(message.trim()).ok()?;
+    let action = value["action"].as_str()?;
+    let id = value["id"].as_str()?;
+    (action == "stop" && uuid::Uuid::parse_str(id).is_ok()).then(|| format!("stop {id}"))
 }
 
 /// Removes the selected text, if any; `true` when something was selected.
@@ -2594,5 +2869,109 @@ mod tests {
             decoded,
             "0\tcursor/auto-smart\t✓ 300k\n1\tcursor/grok-4.7\t✓ 256k · current\n"
         );
+    }
+
+    #[test]
+    fn xctx_agent_paste_accepts_stop_only() {
+        let id = "123e4567-e89b-12d3-a456-426614174000";
+        assert_eq!(
+            parse_xctx_agent_paste(&format!(r#"{{"action":"stop","id":"{id}"}}"#)),
+            Some(format!("stop {id}"))
+        );
+        assert_eq!(
+            parse_xctx_agent_paste(&format!(r#"{{"action":"merge","id":"{id}"}}"#)),
+            None
+        );
+        assert_eq!(
+            parse_xctx_agent_paste(&format!(r#"{{"action":"discard","id":"{id}"}}"#)),
+            None
+        );
+        assert_eq!(
+            parse_xctx_agent_paste(r#"{"action":"stop","id":"not-a-uuid"}"#),
+            None
+        );
+        assert_eq!(parse_xctx_agent_paste("invalid"), None);
+    }
+
+    #[test]
+    fn user_turn_wraps_narrow_lines_without_trailing_spaces_and_supports_plain_fallback() {
+        let plain = format_user_turn_with(
+            "please inspect the parser and fix edge cases",
+            &["[image 1]".into()],
+            28,
+            false,
+            None,
+        );
+        assert!(!plain.contains("\x1b["), "{plain:?}");
+        assert!(plain.contains("  | [image 1]\n"), "{plain}");
+        for line in plain.lines() {
+            assert_eq!(line, line.trim_end(), "no trailing spaces: {line:?}");
+            assert!(ui::display_width(line) <= 28, "fits narrow width: {line:?}");
+        }
+
+        let colored = format_user_turn_with("fix bug", &[], 60, true, Some("EDIT_LINK"));
+        assert!(colored.contains("┃"), "{colored}");
+        assert!(colored.contains("fix bug"), "{colored}");
+        assert!(colored.contains("EDIT_LINK"), "{colored}");
+    }
+
+    #[test]
+    fn live_thinking_is_collapsed_by_default_and_expands_on_toggle() {
+        let thought = "step one: read file\nstep two: check tests\nstep three: edit";
+        let collapsed = format_live_thinking(thought, false, 60, false);
+        assert_eq!(collapsed.len(), 1);
+        assert!(
+            collapsed[0].contains("▸ Thinking · 3 lines"),
+            "{collapsed:?}"
+        );
+        assert!(collapsed[0].contains("step three: edit"), "{collapsed:?}");
+        assert!(!collapsed[0].contains("\x1b["));
+
+        let expanded = format_live_thinking(thought, true, 60, false);
+        assert_eq!(expanded.len(), 4);
+        assert!(expanded[0].contains("▾ Thinking · 3 lines"));
+        assert!(expanded[1].contains("| step one: read file"));
+    }
+
+    #[test]
+    fn plain_terminal_agent_strip_renders_states_coding_narrow_and_plain_fallback() {
+        let agents = vec![
+            serde_json::json!({
+                "id": "123e4567-e89b-12d3-a456-426614174000",
+                "name": "mint",
+                "state": "running",
+                "coding": true,
+                "cost": 0.0123,
+                "task": "refactor parser and add unit tests"
+            }),
+            serde_json::json!({
+                "id": "123e4567-e89b-12d3-a456-426614174001",
+                "name": "sky",
+                "state": "needs-you",
+                "coding": false,
+                "cost": 0.0,
+                "task": "Should we keep legacy fallback?"
+            }),
+        ];
+        let rows = format_plain_agents(&agents, 0, 80, false);
+        assert_eq!(rows.len(), 3);
+        assert!(!rows.join("\n").contains("\x1b["));
+        assert!(
+            rows[0].contains("Deck · 2 agents (1 running, 1 needs-you)"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[1].contains("@mint [code]") && rows[1].contains("$0.0123"),
+            "{rows:?}"
+        );
+        assert!(
+            rows[2].contains("! @sky") && rows[2].contains("needs-you"),
+            "{rows:?}"
+        );
+
+        let narrow = format_plain_agents(&agents, 0, 40, false);
+        for row in &narrow {
+            assert!(ui::display_width(row) <= 40, "narrow row overflow: {row:?}");
+        }
     }
 }

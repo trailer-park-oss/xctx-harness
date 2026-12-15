@@ -11,6 +11,15 @@ use hypo_core::ui;
 const INDENT: &str = "  ";
 pub const CODE: &str = "\x1b[38;5;180m";
 pub const HEADING: &str = "\x1b[1;38;5;141m";
+const HEADING_H1: &str = "\x1b[1;38;2;216;196;255m";
+const HEADING_H3: &str = "\x1b[1;38;2;226;232;240m";
+const QUOTE_RAIL: &str = "\x1b[38;2;86;96;118m";
+const QUOTE_TEXT: &str = "\x1b[38;2;156;166;184m";
+const FENCE_RULE: &str = "\x1b[38;2;78;86;104m";
+const FENCE_LANG: &str = "\x1b[38;2;148;158;180m";
+const RULE_LINE: &str = "\x1b[38;2;64;72;88m";
+const BULLET: &str = "\x1b[38;5;141m";
+const SUB_BULLET: &str = "\x1b[38;2;120;130;150m";
 pub const RESET: &str = "\x1b[0m";
 
 pub struct Markdown {
@@ -25,6 +34,7 @@ pub struct Markdown {
     bold: bool,
     code: bool,
     fence: bool,
+    quote: bool,
     /// Image kinds the terminal can show.
     graphics: diagram::Graphics,
     /// Raw lines of the table being collected; drawn when the table ends.
@@ -85,13 +95,14 @@ impl Markdown {
         Self {
             buf: String::new(),
             color: ui::color(),
-            width: ui::width() - 1,
+            width: ui::width().saturating_sub(1).max(20),
             col: 0,
             line_start: true,
             started: false,
             bold: false,
             code: false,
             fence: false,
+            quote: false,
             graphics: diagram::Graphics::from_env(),
             table: Vec::new(),
             diagram: None,
@@ -109,7 +120,7 @@ impl Markdown {
     pub fn finish(&mut self) -> String {
         self.capture.feed("", true);
         let mut out = self.render(true);
-        if self.color && (self.bold || self.code || self.fence) {
+        if self.color && (self.bold || self.code || self.fence || self.quote) {
             out.push_str(RESET);
         }
         out
@@ -119,14 +130,14 @@ impl Markdown {
         let mut out = String::new();
         while !self.buf.is_empty() {
             if self.line_start {
-                // Undecided: a short prefix that could still become a fence, heading or bullet.
+                // Undecided: a short prefix that could still become a fence, heading, hr, quote or bullet.
                 let undecided = !flush
-                    && self.buf.len() < 4
+                    && self.buf.len() < 6
                     && !self.buf.contains('\n')
                     && self
                         .buf
                         .chars()
-                        .all(|c| matches!(c, '`' | '#' | '-' | '*' | ' '));
+                        .all(|c| matches!(c, '`' | '#' | '-' | '*' | '_' | '>' | ' '));
                 if undecided {
                     break;
                 }
@@ -170,15 +181,40 @@ impl Markdown {
                         break;
                     };
                     let line: String = self.buf.drain(..end).collect();
+                    let lang = line.trim().trim_start_matches('`').trim();
                     if !self.fence
-                        && let Some(kind) = self.graphics.kind(line.trim().trim_start_matches('`'))
+                        && let Some(kind) = self.graphics.kind(lang)
                     {
                         self.diagram = Some(diagram::Block::new(kind));
                         continue;
                     }
                     self.fence = !self.fence;
-                    out.push_str(&ui::dim(line.trim_end()));
-                    if !self.fence {
+                    let avail = self.width.saturating_sub(INDENT.len()).max(8);
+                    if self.fence {
+                        if self.color {
+                            if lang.is_empty() {
+                                let bar = "─".repeat(avail.min(24).saturating_sub(1));
+                                out.push_str(&format!("{FENCE_RULE}╭{bar}{RESET}"));
+                            } else {
+                                let shown = ui::fit(lang, avail.saturating_sub(6).max(4));
+                                let used = 4 + ui::display_width(&shown);
+                                let tail = "─".repeat(avail.min(56).saturating_sub(used));
+                                out.push_str(&format!(
+                                    "{FENCE_RULE}╭─ {FENCE_LANG}{shown}{FENCE_RULE} {tail}{RESET}"
+                                ));
+                            }
+                        } else if lang.is_empty() {
+                            out.push_str("---");
+                        } else {
+                            out.push_str(&format!("--- {lang} ---"));
+                        }
+                    } else {
+                        if self.color {
+                            let bar = "─".repeat(avail.min(24).saturating_sub(1));
+                            out.push_str(&format!("{FENCE_RULE}╰{bar}{RESET}"));
+                        } else {
+                            out.push_str("---");
+                        }
                         // The block just closed (the capture saw this line first): offer to copy it.
                         let n = CODE_BLOCKS
                             .lock()
@@ -199,6 +235,31 @@ impl Markdown {
                     }
                     continue;
                 }
+                if !self.fence && maybe_hr_prefix(&self.buf) {
+                    let Some(end) = self
+                        .buf
+                        .find('\n')
+                        .map(|i| i + 1)
+                        .or(flush.then_some(self.buf.len()))
+                    else {
+                        break;
+                    };
+                    if is_hr(self.buf[..end].trim()) {
+                        let line: String = self.buf.drain(..end).collect();
+                        let rule_w = self.width.saturating_sub(INDENT.len()).clamp(8, 48);
+                        if self.color {
+                            out.push_str(&format!("{RULE_LINE}{}{RESET}", "─".repeat(rule_w)));
+                        } else {
+                            out.push_str("---");
+                        }
+                        if line.ends_with('\n') {
+                            out.push('\n');
+                            out.push_str(INDENT);
+                            self.col = INDENT.len();
+                        }
+                        continue;
+                    }
+                }
                 self.line_start = false;
                 if self.fence {
                     if self.color {
@@ -210,16 +271,60 @@ impl Markdown {
                 if (1..=6).contains(&hashes) && self.buf[hashes..].starts_with(' ') {
                     self.buf.drain(..=hashes);
                     if self.color {
-                        out.push_str(HEADING);
+                        let style = match hashes {
+                            1 => HEADING_H1,
+                            2 => HEADING,
+                            _ => HEADING_H3,
+                        };
+                        out.push_str(style);
                     }
                     self.bold = true;
+                } else if self.buf.starts_with("> ") {
+                    self.buf.drain(..2);
+                    self.quote = true;
+                    if self.color {
+                        out.push_str(&format!("{QUOTE_RAIL}│ {RESET}{QUOTE_TEXT}"));
+                    } else {
+                        out.push_str("| ");
+                    }
+                    self.col += 2;
+                } else if self.buf == ">" || self.buf.starts_with(">\n") {
+                    self.buf.drain(..1);
+                    self.quote = true;
+                    if self.color {
+                        out.push_str(&format!("{QUOTE_RAIL}│{RESET}{QUOTE_TEXT}"));
+                    } else {
+                        out.push('|');
+                    }
+                    self.col += 1;
                 } else if self.buf.starts_with("- ")
                     || (self.buf.starts_with("* ") && !self.buf.starts_with("**"))
                 {
                     self.buf.drain(..2);
-                    out.push_str(&ui::accent("•"));
-                    out.push(' ');
+                    if self.color {
+                        out.push_str(&format!("{BULLET}•{RESET} "));
+                    } else {
+                        out.push_str("• ");
+                    }
                     self.col += 2;
+                } else {
+                    let spaces = self.buf.bytes().take_while(|&b| b == b' ').count();
+                    let rest = &self.buf[spaces..];
+                    if (2..=4).contains(&spaces)
+                        && (rest.starts_with("- ")
+                            || (rest.starts_with("* ") && !rest.starts_with("**")))
+                    {
+                        self.buf.drain(..spaces + 2);
+                        for _ in 0..spaces {
+                            out.push(' ');
+                        }
+                        if self.color {
+                            out.push_str(&format!("{SUB_BULLET}◦{RESET} "));
+                        } else {
+                            out.push_str("◦ ");
+                        }
+                        self.col += spaces + 2;
+                    }
                 }
                 continue;
             }
@@ -228,11 +333,12 @@ impl Markdown {
             match c {
                 '\n' => {
                     self.buf.drain(..1);
-                    if self.color && (self.bold || self.code || self.fence) {
+                    if self.color && (self.bold || self.code || self.fence || self.quote) {
                         out.push_str(RESET);
                     }
                     self.bold = false;
                     self.code = false;
+                    self.quote = false;
                     out.push('\n');
                     out.push_str(INDENT);
                     self.col = INDENT.len();
@@ -256,7 +362,13 @@ impl Markdown {
                     self.buf.drain(..1);
                     self.code = !self.code;
                     if self.color {
-                        out.push_str(if self.code { CODE } else { "\x1b[39m" });
+                        if self.code {
+                            out.push_str(CODE);
+                        } else if self.quote {
+                            out.push_str(QUOTE_TEXT);
+                        } else {
+                            out.push_str("\x1b[39m");
+                        }
                     }
                     if self.color && !self.code && self.bold {
                         out.push_str("\x1b[1m");
@@ -333,7 +445,7 @@ impl Markdown {
     fn show_table(&mut self, out: &mut String) {
         let lines = table::render(
             &std::mem::take(&mut self.table),
-            self.width - INDENT.len(),
+            self.width.saturating_sub(INDENT.len()).max(10),
             self.color,
         );
         out.push_str(&lines.join(&format!("\n{INDENT}")));
@@ -348,7 +460,7 @@ impl Markdown {
         let Some(block) = self.diagram.take() else {
             return;
         };
-        out.push_str(&block.show(self.width - INDENT.len()));
+        out.push_str(&block.show(self.width.saturating_sub(INDENT.len()).max(10)));
         out.push_str(INDENT);
         self.col = INDENT.len();
         self.line_start = true;
@@ -359,25 +471,59 @@ impl Markdown {
     fn push_text(&mut self, out: &mut String, text: &str) {
         for piece in text.split_inclusive(' ') {
             let word = ui::display_width(piece.trim_end());
-            if !self.fence && self.col > INDENT.len() && self.col + word > self.width {
+            let min_col = INDENT.len() + if self.quote { 2 } else { 0 };
+            if !self.fence && self.col > min_col && self.col + word > self.width {
                 // Close styles for the line break, then reopen them on the new line.
                 if self.color {
                     out.push_str(RESET);
                 }
                 out.push('\n');
                 out.push_str(INDENT);
+                self.col = INDENT.len();
+                if self.quote {
+                    if self.color {
+                        out.push_str(&format!("{QUOTE_RAIL}│ {RESET}{QUOTE_TEXT}"));
+                    } else {
+                        out.push_str("| ");
+                    }
+                    self.col += 2;
+                }
                 if self.color && self.bold {
                     out.push_str("\x1b[1m");
                 }
                 if self.color && self.code {
                     out.push_str(CODE);
                 }
-                self.col = INDENT.len();
             }
             out.push_str(piece);
             self.col += ui::display_width(piece);
         }
     }
+}
+
+fn maybe_hr_prefix(buf: &str) -> bool {
+    let line = buf.split('\n').next().unwrap_or(buf).trim();
+    line.len() >= 3 && line.chars().all(|c| matches!(c, '-' | '*' | '_' | ' '))
+}
+
+fn is_hr(trimmed: &str) -> bool {
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch == ' ' {
+            continue;
+        }
+        if !matches!(ch, '-' | '*' | '_') {
+            return false;
+        }
+        match marker {
+            None => marker = Some(ch),
+            Some(m) if m != ch => return false,
+            _ => {}
+        }
+        count += 1;
+    }
+    count >= 3
 }
 
 /// What a table check at the start of a line decided.
@@ -576,5 +722,38 @@ mod tests {
         assert!(out.contains("┌"), "{out:?}");
         assert!(!out.contains("|---|"), "{out:?}");
         assert!(out.contains("\x1b]7771;kind=svg,"), "{out:?}");
+    }
+
+    #[test]
+    fn headings_quotes_rules_and_nested_bullets_survive_chunking() {
+        let src = "# Title\n## Section\n### Detail\n> quoted alpha beta\n---\n- top\n  - nested\n";
+        let whole = render(&[src]);
+        let chars: Vec<String> = src.chars().map(String::from).collect();
+        let chunks: Vec<&str> = chars.iter().map(String::as_str).collect();
+        assert_eq!(whole, render(&chunks));
+        let plain = strip(&whole);
+        assert!(plain.contains("Title") && plain.contains("Section") && plain.contains("Detail"));
+        assert!(plain.contains("│ quoted alpha beta"), "{plain}");
+        assert!(plain.contains("────────"), "{plain}");
+        assert!(
+            plain.contains("• top") && plain.contains("  ◦ nested"),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn blockquotes_and_fences_keep_plain_fallback_and_narrow_wrap() {
+        let mut md = Markdown {
+            color: false,
+            width: 24,
+            ..Markdown::new()
+        };
+        let mut out = md.feed("> one two three four five six\n---\n```rust\nlet a = 1;\n```\n");
+        out.push_str(&md.finish());
+        assert!(!out.contains("\x1b["), "{out:?}");
+        assert!(out.contains("  | one two three four"), "{out}");
+        assert!(out.contains("\n  | five six"), "{out}");
+        assert!(out.contains("  --- rust ---"), "{out}");
+        assert!(out.contains("  let a = 1;\n"), "{out}");
     }
 }
