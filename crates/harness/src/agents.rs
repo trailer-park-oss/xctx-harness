@@ -114,7 +114,7 @@ impl AgentSession {
 
     fn stop_process(&self) {
         let mut child_opt = self.child.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(ref mut child) = child_opt {
+        if let Some(child) = &mut child_opt {
             pty::kill_process_group(child, STOP_GRACE);
         }
         {
