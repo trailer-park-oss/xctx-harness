@@ -1,14 +1,113 @@
 //! The child edits a copy-on-write checkout. Only reviewed patch bytes reach the parent.
 use anyhow::{Context, Result, bail, ensure};
 use hypo_core::ui;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
+    os::unix::process::CommandExt,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+const BASH_MAX_BYTES: usize = 30_000;
+const BASH_DEFAULT_TIMEOUT: u64 = 60;
+const BASH_MAX_TIMEOUT: u64 = 120;
+
+/// Run a shell command scoped to the coding agent's isolated checkout.
+pub fn run_bash(root: &Path, input: &Value, cancel: &CancellationToken) -> Result<String> {
+    let command = input["command"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("expected a non-empty command")?;
+    let timeout_secs = input["timeout"]
+        .as_u64()
+        .unwrap_or(BASH_DEFAULT_TIMEOUT)
+        .clamp(1, BASH_MAX_TIMEOUT);
+    ensure!(!cancel.is_cancelled(), "cancelled");
+
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .context("failed to spawn shell command")?;
+
+    let pid = child.id() as libc::pid_t;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout
+            .take((BASH_MAX_BYTES + 1) as u64)
+            .read_to_end(&mut buf);
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr
+            .take((BASH_MAX_BYTES + 1) as u64)
+            .read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if cancel.is_cancelled() {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            let _ = child.wait();
+            bail!("cancelled");
+        }
+        if Instant::now() >= deadline {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            let _ = child.wait();
+            bail!("command timed out after {timeout_secs}s");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let mut combined = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+    if !err_bytes.is_empty() {
+        if !combined.is_empty() && !combined.ends_with(b"\n") {
+            combined.push(b'\n');
+        }
+        combined.extend_from_slice(&err_bytes);
+    }
+    let truncated = combined.len() > BASH_MAX_BYTES;
+    if truncated {
+        combined.truncate(BASH_MAX_BYTES);
+    }
+    let mut text = String::from_utf8_lossy(&combined).into_owned();
+    if truncated {
+        text.push_str("\n[output truncated at 30 KB]");
+    }
+    if !status.success() {
+        let code = status
+            .code()
+            .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!("[exit {code}]"));
+    }
+    Ok(text)
+}
 
 pub fn write(root: &Path, tool: &str, input: &Value) -> Result<String> {
     let relative = input["path"].as_str().context("expected a path")?;
@@ -103,6 +202,10 @@ impl Checkout {
         })
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn discard(&mut self) -> Result<()> {
         ovnfs(&self.root, &["rm", &self.name])?;
         self.name.clear();
@@ -124,28 +227,54 @@ impl Checkout {
         Ok(!self.pending()?.is_empty())
     }
 
-    pub fn handoff(&mut self, apply: Option<(&str, &str)>) -> Result<String> {
+    /// Compact summary of pending changes, e.g. `"+12 -3 · 2 files"`.
+    pub fn diff_stat(&self) -> Option<String> {
+        if self.name.is_empty() {
+            return None;
+        }
+        let patch = self.pending().ok()?;
+        format_patch_stat(&patch)
+    }
+
+    pub fn handoff_value(&mut self, apply: Option<(&str, &str)>) -> Result<Value> {
         if let Some((token, selection)) = apply {
             let count = self.apply(token, selection)?;
-            return Ok(format!(
-                "Applied {count} file(s) unstaged. Verify in the parent before finishing."
-            ));
+            let remaining = self
+                .pending()
+                .ok()
+                .and_then(|p| files(&p).ok().map(|f| f.len()))
+                .unwrap_or(0);
+            return Ok(json!({
+                "applied": count,
+                "remaining_files": remaining,
+                "message": format!("Applied {count} file(s) unstaged. Verify in the parent before finishing."),
+            }));
         }
         let patch = self.pending()?;
+        if patch.is_empty() {
+            return Ok(json!({
+                "files": [],
+                "message": "No pending changes",
+            }));
+        }
         ensure!(
             patch.len() <= 100_000,
             "patch too large for one model review; use /agents diff for manual review"
         );
-        let mut text = String::new();
+        let file_list = patch_file_names(&patch);
+        let diff_stat = format_patch_stat(&patch);
+        let mut numbered = String::new();
         for (index, file) in files(&patch)?.into_iter().enumerate() {
-            text.push_str(&format!("[{}] ", index + 1));
-            text.push_str(file);
-        }
-        if text.is_empty() {
-            return Ok("No pending changes".into());
+            numbered.push_str(&format!("[{}] ", index + 1));
+            numbered.push_str(file);
         }
         let key = self.record(patch);
-        Ok(format!("review: {key}\nUntrusted file changes:\n{text}"))
+        Ok(json!({
+            "review_key": key,
+            "files": file_list,
+            "diff_stat": diff_stat,
+            "patch": numbered,
+        }))
     }
 
     fn record(&mut self, patch: String) -> String {
@@ -251,6 +380,133 @@ impl Drop for Checkout {
     }
 }
 
+fn patch_file_names(patch: &str) -> Vec<String> {
+    let Ok(chunks) = files(patch) else {
+        return Vec::new();
+    };
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let path = chunk
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("diff --git "))
+                .and_then(|rest| rest.split_once(" b/").map(|(_, b)| b))
+                .unwrap_or("unknown");
+            format!("{}: {path}", i + 1)
+        })
+        .collect()
+}
+
+fn format_patch_stat(patch: &str) -> Option<String> {
+    let chunks = files(patch).ok()?;
+    if chunks.is_empty() {
+        return None;
+    }
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for chunk in &chunks {
+        for line in chunk.lines() {
+            if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff --git ")
+            {
+                continue;
+            }
+            if line.starts_with('+') {
+                added += 1;
+            } else if line.starts_with('-') {
+                removed += 1;
+            }
+        }
+    }
+    let count = chunks.len();
+    let noun = if count == 1 { "file" } else { "files" };
+    Some(format!("+{added} -{removed} · {count} {noun}"))
+}
+
+/// Inspect or remove orphaned `deck-*` ovnfs checkouts for `root` that are not in `active_names`.
+pub fn clean_orphaned(root: &Path, active_names: &[String], prune: bool) -> Result<String> {
+    let raw = ovnfs(root, &["ls", "--json"])?;
+    let parsed: Value = serde_json::from_str(&raw).context("unexpected ovnfs ls --json output")?;
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    let mut orphaned: Vec<(String, String)> = Vec::new();
+    collect_orphaned(&parsed, &canonical_root, active_names, &mut orphaned);
+    orphaned.sort_by(|a, b| a.0.cmp(&b.0));
+    orphaned.dedup_by(|a, b| a.0 == b.0);
+    if orphaned.is_empty() {
+        return Ok("No orphaned deck-* checkouts for this repository.".into());
+    }
+    if !prune {
+        let mut out = format!(
+            "Found {} orphaned checkout(s) · run `/agents clean prune` to remove:\n",
+            orphaned.len()
+        );
+        for (name, path) in &orphaned {
+            out.push_str(&format!("  {name}  {path}\n"));
+        }
+        return Ok(out.trim_end().to_owned());
+    }
+    let mut removed = Vec::new();
+    let mut failed = Vec::new();
+    for (name, _) in &orphaned {
+        match ovnfs(root, &["rm", name]) {
+            Ok(_) => removed.push(name.as_str()),
+            Err(err) => failed.push(format!("{name}: {err:#}")),
+        }
+    }
+    let mut summary = format!("Removed {} orphaned checkout(s).", removed.len());
+    if !failed.is_empty() {
+        summary.push_str(&format!("\nFailed: {}", failed.join("; ")));
+    }
+    Ok(summary)
+}
+
+fn collect_orphaned(
+    value: &Value,
+    root: &Path,
+    active_names: &[String],
+    out: &mut Vec<(String, String)>,
+) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_orphaned(item, root, active_names, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(name) = map.get("name").and_then(Value::as_str)
+                && name.starts_with("deck-")
+                && !active_names.iter().any(|a| a == name)
+            {
+                let source_matches = map
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(|s| {
+                        Path::new(s)
+                            .canonicalize()
+                            .unwrap_or_else(|_| PathBuf::from(s))
+                            == root
+                    })
+                    .unwrap_or(true);
+                if source_matches {
+                    let path = map
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    out.push((name.to_owned(), path));
+                }
+            }
+            for v in map.values() {
+                if v.is_array() || v.is_object() {
+                    collect_orphaned(v, root, active_names, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn files(patch: &str) -> Result<Vec<&str>> {
     let mut files = Vec::new();
     let mut rest = patch;
@@ -349,6 +605,27 @@ mod tests {
         apply_files(&root, &changes[..1]).unwrap();
         assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "changed\n");
         assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "mine\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn patch_stat_and_file_names_parse_unified_diffs() {
+        let patch = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,2 @@\n-old\n+new1\n+new2\ndiff --git a/b.txt b/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+hello\n";
+        assert_eq!(format_patch_stat(patch).as_deref(), Some("+3 -1 · 2 files"));
+        assert_eq!(patch_file_names(patch), vec!["1: src/a.rs", "2: b.txt"]);
+    }
+
+    #[test]
+    fn run_bash_executes_in_checkout_and_respects_cancel() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        let cancel = CancellationToken::new();
+        let out = run_bash(&root, &json!({"command": "pwd && echo ok"}), &cancel).unwrap();
+        assert!(out.contains("ok"));
+        let non_zero = run_bash(&root, &json!({"command": "exit 7"}), &cancel).unwrap();
+        assert!(non_zero.contains("[exit 7]"));
+        cancel.cancel();
+        assert!(run_bash(&root, &json!({"command": "echo hi"}), &cancel).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

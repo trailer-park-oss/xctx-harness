@@ -95,6 +95,7 @@ impl Agent {
                     .filter(|t| t["name"] == "edit_file"),
             );
             tools.push(json!({"name":"create_file","description":"Create a new UTF-8 file in the checkout, including parent directories.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"]}}));
+            tools.push(json!({"name":"bash","description":"Run a shell command in this isolated checkout (e.g., cargo test, linters). Timeout defaults to 60s (max 120s). Output is capped at 30 KB.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}}));
         }
         Self {
             coding,
@@ -132,11 +133,14 @@ impl Agent {
         Ok(())
     }
 
-    fn child_tool(&self, name: &str, input: &Value) -> Result<String> {
+    fn child_tool(&self, name: &str, input: &Value, cancel: &CancellationToken) -> Result<String> {
         match name {
             "inspect" => tasks::inspect(&std::env::current_dir()?, input),
             "edit_file" | "create_file" if self.coding => {
                 crate::coding::write(&std::env::current_dir()?, name, input)
+            }
+            "bash" if self.coding => {
+                crate::coding::run_bash(&std::env::current_dir()?, input, cancel)
             }
             "ask" => {
                 let question =
@@ -433,6 +437,9 @@ impl Agent {
                 };
                 let busy_label = busy_tool_label(name, input, &pre_snapshot);
                 term::set_busy(Some(busy_label.trim()));
+                if self.budget.is_some() {
+                    crate::agents::report_activity(self.spent.cost, Some(busy_label.trim()));
+                }
                 let bash_snapshots: Vec<(String, String)> =
                     if name == "bash" && self.budget.is_none() {
                         extract_bash_writes(shown)
@@ -447,7 +454,7 @@ impl Agent {
                     };
                 let tool_started = Instant::now();
                 let outcome = if self.budget.is_some() {
-                    self.child_tool(name, input)
+                    self.child_tool(name, input, cancel)
                 } else {
                     let spent = std::cell::Cell::from_mut(&mut self.spent);
                     let ctx = tools::Ctx {

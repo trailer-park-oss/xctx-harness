@@ -76,11 +76,13 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "spawn",
         label: "Spawn",
-        description: "Start an agent. Batch independent spawn calls in one reply. Returns id and collects its report and coding diff before your next step. Set background=true only for launch-only requests. Read-only by default. Use coding=true for edits in an isolated checkout at the project root. Review and apply requested edits with agents. Optional research folder and USD budget (default 1).",
+        description: "Start an agent. Batch independent spawn calls in one reply. Returns structured JSON with id, name, state, report, and (for coding) review_key, files, diff_stat, and patch. Set background=true only for launch-only requests. Read-only by default; use coding=true for edits and test execution in an isolated checkout at the project root. Optional model, thinking (off|minimal|low|medium|high|xhigh|max), research folder, and USD budget (default 1).",
         args: &[
             ("task", "string"),
             ("coding", "boolean"),
             ("background", "boolean"),
+            ("model", "string?"),
+            ("thinking", "string?"),
             ("folder", "string?"),
             ("budget", "number"),
         ],
@@ -90,7 +92,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "agents",
         label: "Agents",
-        description: "Manage delegated work. list shows current cards. Other actions need an id. wait blocks up to 60 seconds for a report, question or failure; report reads immediately. review returns the numbered coding patch and review key. apply requires that key in review plus files ('all' or '1,3'); applies reviewed edits unstaged. finish retires a collected completed agent only when no edits are pending. Never apply unrequested changes.",
+        description: "Manage delegated work. list shows current cards. Other actions accept id (UUID, prefix, or @name). wait blocks up to 60s for a report, question or failure; report reads immediately. review returns structured JSON with review_key, files, and patch. apply requires review_key in review plus files ('all' or '1,3'); applies reviewed edits unstaged. finish retires a collected completed agent only when no edits are pending.",
         args: &[
             ("action", "string?"),
             ("id", "string?"),

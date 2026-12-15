@@ -30,12 +30,11 @@ struct Command {
 const COMMANDS: &[Command] = &[
     Command {
         name: "/code",
-        about: "edit in a private checkout: /code <task> · review with /agents diff <name>",
+        about: "edit in a private checkout: /code [--model <m>] [--think <lvl>] <task>",
         live: None,
         run: |s, arg| {
-            let id = s
-                .agent
-                .spawn(&serde_json::json!({"task":arg,"coding":true}))?;
+            let input = crate::deck::parse_spawn_args(arg, true)?;
+            let id = s.agent.spawn(&input)?;
             say(&format!(
                 "  {}  {id} · /agents diff {id}",
                 ui::accent("Coding")
@@ -45,17 +44,18 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/spawn",
-        about: "start a read-only terminal: /spawn <task>",
+        about: "start a read-only terminal: /spawn [--model <m>] [--think <lvl>] <task>",
         live: None,
         run: |s, arg| {
-            let id = s.agent.spawn(&serde_json::json!({"task":arg}))?;
+            let input = crate::deck::parse_spawn_args(arg, false)?;
+            let id = s.agent.spawn(&input)?;
             say(&format!("  {}  {id} · /agents", ui::accent("Started")));
             Ok(true)
         },
     },
     Command {
         name: "/agents",
-        about: "list agents · stop|show|diff|merge|discard <name> · apply <name> <review> <1,3|all>",
+        about: "list agents · stop|show|diff|discard <name> · apply <name> <review> <1,3|all> · clean [prune]",
         live: Some(|arg| agent_notice(crate::deck::command(arg))),
         run: |_, arg| {
             agent_notice(crate::deck::command(arg));

@@ -10,15 +10,16 @@ pub const GUIDANCE: &str = "\nAgent Deck (interactive session):
 When the user requests a background agent or delegated edits, call `spawn` once per independent assignment. \
 Give each a self-contained goal, paths, constraints and expected result. Keep write scopes disjoint. \
 Research is read-only (optional folder). For coding set coding=true, omit folder and start at a Git root with ovnfs on PATH. \
-A coding agent edits text in a private checkout, cannot run tests or shell commands, and never edits the parent directly. \
+A coding agent edits text and runs focused tests/linters via bash in a private checkout, and never edits the parent directly. \
+Optional model and thinking (off|minimal|low|medium|high|xhigh|max) override defaults per agent. \
 Four cards maximum, $1 default reported-cost budget each, checked between calls; unpriced calls may report zero. \
 Do not silently switch to direct edits on failure. A returned ID means started, not finished. \
 Manage your own handoffs. Call spawn directly once per assignment, batching independent calls in one reply. \
-Set background=true only for launch-only requests. Otherwise the harness collects reports and coding diffs for you. \
-Never respawn running work. Use `agents` with action=wait and id if still running, or report for uncollected completed work. \
+Set background=true only for launch-only requests. Otherwise the harness collects structured JSON (id, name, state, report, review_key, files, patch). \
+Never respawn running work. Use `agents` (accepts id, prefix, or @name) with action=wait if still running, or report for uncollected completed work. \
 For needs-you, relay the question and suggest @name <reply>. Never treat a question or timeout as a final report. \
-Synthesize research directly. For requested implementation, inspect the returned patch (agents action=review with id if missing), \
-and action=apply with id, the returned review key in review, and files=all or a comma-separated selection. Verify changes in the parent. \
+Synthesize research directly. For requested implementation, inspect the returned patch (agents action=review if missing), \
+and action=apply with id, the returned review_key in review, and files=all or a comma-separated selection. Verify changes in the parent. \
 Only apply in-scope requested edits. For review-only, status, or user-managed work, leave the card and files alone. \
 If stale, review again; on conflicts leave pending edits intact. Use action=finish on your own collected agents after integration and verification \
 to release their slots. Never delete unapplied edits. Do not run slash commands in bash.\n";
@@ -29,6 +30,52 @@ pub fn check_budget(limit: f64) -> Result<()> {
         "budget must be positive USD"
     );
     Ok(())
+}
+
+fn normalize_task(task: &str) -> String {
+    task.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Parse `/spawn` or `/code` arguments, extracting optional leading `--model`/`-m` and `--think`/`-t`.
+pub fn parse_spawn_args(raw: &str, coding: bool) -> Result<Value> {
+    let mut rest = raw.trim();
+    let mut model: Option<String> = None;
+    let mut thinking: Option<String> = None;
+    loop {
+        if let Some(after) = rest
+            .strip_prefix("--model ")
+            .or_else(|| rest.strip_prefix("-m "))
+        {
+            let after = after.trim_start();
+            let (val, tail) = after.split_once(char::is_whitespace).unwrap_or((after, ""));
+            ensure!(!val.is_empty(), "expected a model after --model");
+            model = Some(val.to_owned());
+            rest = tail.trim_start();
+        } else if let Some(after) = rest
+            .strip_prefix("--think ")
+            .or_else(|| rest.strip_prefix("--thinking "))
+            .or_else(|| rest.strip_prefix("-t "))
+        {
+            let after = after.trim_start();
+            let (val, tail) = after.split_once(char::is_whitespace).unwrap_or((after, ""));
+            ensure!(!val.is_empty(), "expected a thinking level after --think");
+            thinking = Some(val.to_owned());
+            rest = tail.trim_start();
+        } else {
+            break;
+        }
+    }
+    let mut obj = serde_json::json!({ "task": rest, "coding": coding });
+    if let Some(m) = model {
+        obj["model"] = serde_json::json!(m);
+    }
+    if let Some(t) = thinking {
+        obj["thinking"] = serde_json::json!(t);
+    }
+    Ok(obj)
 }
 
 pub fn spawn(input: &Value, parent: &str, llm: &Llm) -> Result<String> {
@@ -50,8 +97,21 @@ pub fn spawn(input: &Value, parent: &str, llm: &Llm) -> Result<String> {
         folder.is_dir() && folder.starts_with(root),
         "expected a folder under the working directory"
     );
+    let existing = agents::snapshot();
+    let needle = normalize_task(task);
+    if let Some(dup) = existing.iter().find(|r| {
+        matches!(field(r, "state"), "running" | "needs-you")
+            && normalize_task(field(r, "task")) == needle
+    }) {
+        bail!(
+            "agent @{} ({}) is already running that task; use agents action=wait with id {}",
+            field(dup, "name"),
+            field(dup, "id"),
+            field(dup, "id")
+        );
+    }
     ensure!(
-        agents::snapshot().len() < 4,
+        existing.len() < 4,
         "Deck full; discard a finished agent first"
     );
     let coding = input.get("coding").map_or(Ok(false), |v| {
@@ -61,15 +121,32 @@ pub fn spawn(input: &Value, parent: &str, llm: &Llm) -> Result<String> {
         !coding || folder == std::env::current_dir()?,
         "coding agents require the project root"
     );
-    agents::start(
-        task,
-        &folder,
-        budget,
-        parent,
-        &llm.name(),
-        llm::thinking_name(llm.thinking()),
-        coding,
-    )
+    let model = input
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| llm.name());
+    let thinking = match input
+        .get("thinking")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(level) => {
+            ensure!(
+                matches!(
+                    level,
+                    "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                ),
+                "invalid thinking level `{level}`; expected off|minimal|low|medium|high|xhigh|max"
+            );
+            level
+        }
+        None => llm::thinking_name(llm.thinking()),
+    };
+    agents::start(task, &folder, budget, parent, &model, thinking, coding)
 }
 
 fn field<'a>(row: &'a Value, key: &str) -> &'a str {
@@ -110,9 +187,20 @@ pub fn command(args: &str) -> Result<String> {
             .collect::<Vec<_>>()
             .join("\n"));
     }
+    if args == "clean" || args.starts_with("clean ") {
+        let rest = args.strip_prefix("clean").unwrap_or("").trim();
+        let prune = match rest {
+            "" => false,
+            "prune" | "--prune" => true,
+            _ => bail!("expected `/agents clean` or `/agents clean prune`"),
+        };
+        let root = std::env::current_dir()?.canonicalize()?;
+        let active = agents::active_checkout_names();
+        return crate::coding::clean_orphaned(&root, &active, prune);
+    }
     let (action, target) = args
         .split_once(' ')
-        .context("/agents stop|merge|discard|show <name>")?;
+        .context("/agents stop|merge|discard|show|diff|clean <name>")?;
     let mut fields = target.split_whitespace();
     let id = resolve(&rows, fields.next().unwrap_or_default())?;
     if action == "apply" {

@@ -51,12 +51,16 @@ struct ReportMessage {
     state: String,
     cost: f64,
     answer: Option<String>,
+    #[serde(default)]
+    activity: Option<String>,
 }
 
 struct AgentState {
     state: &'static str,
     cost: f64,
     last_answer: Option<String>,
+    activity: Option<String>,
+    diff_stat: Option<String>,
     collected: bool,
     alive: bool,
     initial_task: Option<String>,
@@ -145,14 +149,23 @@ impl AgentSession {
 
     fn to_snapshot_value(&self) -> Value {
         let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        json!({
+        let mut obj = json!({
             "id": self.id.to_string(),
             "name": self.name,
             "coding": self.checkout.is_some(),
             "task": if st.state == "needs-you" { st.last_answer.as_deref().unwrap_or(&self.task) } else { &self.task },
             "state": st.state,
             "cost": st.cost,
-        })
+        });
+        if let Some(activity) = &st.activity
+            && st.state == "running"
+        {
+            obj["activity"] = json!(activity);
+        }
+        if let Some(diff_stat) = &st.diff_stat {
+            obj["diff_stat"] = json!(diff_stat);
+        }
+        obj
     }
 }
 
@@ -240,6 +253,8 @@ impl Manager {
                 state: "running",
                 cost: 0.0,
                 last_answer: None,
+                activity: None,
+                diff_stat: None,
                 collected: false,
                 alive: true,
                 initial_task,
@@ -282,6 +297,56 @@ impl Manager {
             .get(&uuid)
             .cloned()
             .ok_or_else(|| anyhow!("unknown agent {uuid}"))
+    }
+
+    /// Resolve by exact UUID, `@name`, exact name, or unambiguous UUID prefix.
+    fn resolve(&self, target: &str) -> Result<Arc<AgentSession>> {
+        let needle = target.trim().trim_start_matches('@');
+        ensure!(!needle.is_empty(), "expected an agent name or id");
+        if let Ok(uuid) = Uuid::parse_str(needle) {
+            return self
+                .agents
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&uuid)
+                .cloned()
+                .ok_or_else(|| anyhow!("unknown agent {uuid}"));
+        }
+        let map = self.agents.lock().unwrap_or_else(|p| p.into_inner());
+        let mut matches = map
+            .values()
+            .filter(|s| s.name == needle || s.id.to_string().starts_with(needle))
+            .cloned();
+        let first = matches
+            .next()
+            .ok_or_else(|| anyhow!("no matching agent `{target}`; use agents action=list"))?;
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous agent `{target}`; provide a fuller id or exact @name"
+        );
+        Ok(first)
+    }
+
+    fn active_checkout_names(&self) -> Vec<String> {
+        let sessions: Vec<Arc<AgentSession>> = self
+            .agents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        sessions
+            .into_iter()
+            .filter_map(|s| {
+                s.checkout.as_ref().map(|w| {
+                    w.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .name()
+                        .to_owned()
+                })
+            })
+            .filter(|n| !n.is_empty())
+            .collect()
     }
 
     fn snapshot(&self) -> Vec<Value> {
@@ -375,6 +440,12 @@ impl Manager {
             return;
         }
 
+        let diff_stat = if let Some(work) = &session.checkout {
+            work.lock().unwrap_or_else(|p| p.into_inner()).diff_stat()
+        } else {
+            None
+        };
+
         let arm_fallback = {
             let mut st = session.state.lock().unwrap_or_else(|p| p.into_inner());
             if msg.cost.is_finite() && msg.cost >= 0.0 {
@@ -383,9 +454,11 @@ impl Manager {
             if !st.alive {
                 return;
             }
-            st.last_answer = msg.answer;
-            st.collected = false;
-            session.changed.notify_all();
+            if msg.answer.is_some() || msg.state != "running" {
+                st.last_answer = msg.answer;
+                st.collected = false;
+            }
+            st.diff_stat = diff_stat;
             if let Some(normalized) = normalize_state(&msg.state) {
                 // Do not flip to "done" on a startup report before the initial task is sent.
                 let waiting_for_initial =
@@ -394,6 +467,12 @@ impl Manager {
                     st.state = normalized;
                 }
             }
+            st.activity = if st.state == "running" {
+                msg.activity.or_else(|| st.activity.clone())
+            } else {
+                None
+            };
+            session.changed.notify_all();
             if st.initial_task.is_some() && !st.fallback_armed {
                 st.fallback_armed = true;
                 true
@@ -537,11 +616,11 @@ pub fn discard(id: &str) -> Result<()> {
     mgr.discard(id)
 }
 
-fn collect(
+fn collect_value(
     session: &AgentSession,
     wait: bool,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<String> {
+) -> Result<Value> {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
     while wait && state.state == "running" && std::time::Instant::now() < deadline {
@@ -553,28 +632,61 @@ fn collect(
             .0;
     }
     state.collected = state.state == "done" && state.last_answer.is_some();
-    Ok(json!({"name": session.name,"state":state.state,"coding":session.checkout.is_some(),"report":state.last_answer}).to_string())
+    let mut obj = json!({
+        "id": session.id.to_string(),
+        "name": session.name,
+        "state": state.state,
+        "coding": session.checkout.is_some(),
+        "cost": state.cost,
+        "report": state.last_answer,
+    });
+    if let Some(diff_stat) = &state.diff_stat {
+        obj["diff_stat"] = json!(diff_stat);
+    }
+    Ok(obj)
+}
+
+fn collect(
+    session: &AgentSession,
+    wait: bool,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String> {
+    Ok(collect_value(session, wait, cancel)?.to_string())
 }
 
 pub fn handoff(id: &str, cancel: &tokio_util::sync::CancellationToken) -> Result<String> {
     let session = current_manager()
         .context("no active agent sessions")?
-        .get(id)?;
-    let report = collect(&session, true, cancel)?;
-    let mut result = format!("Agent id: {id}\n{report}");
+        .resolve(id)?;
+    let mut payload = collect_value(&session, true, cancel)?;
     let ready = {
         let st = session.state.lock().unwrap_or_else(|p| p.into_inner());
         st.collected
     };
-    if ready && session.checkout.is_some() && !cancel.is_cancelled() {
-        result.push('\n');
-        match manage(&json!({"action":"review","id":id}), cancel) {
-            Ok(diff) => result.push_str(&diff),
-            Err(error) => result.push_str(&format!("Review unavailable: {error:#}")),
+    if ready
+        && let Some(work) = &session.checkout
+        && !cancel.is_cancelled()
+    {
+        match work
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .handoff_value(None)
+        {
+            Ok(review) => {
+                if let (Some(dst), Some(src)) = (payload.as_object_mut(), review.as_object()) {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Err(error) => {
+                payload["review_error"] = json!(format!("{error:#}"));
+            }
         }
     }
-    Ok(result)
+    Ok(payload.to_string())
 }
+
 pub fn manage(input: &Value, cancel: &tokio_util::sync::CancellationToken) -> Result<String> {
     let id = input["id"].as_str();
     let action = input["action"]
@@ -584,7 +696,7 @@ pub fn manage(input: &Value, cancel: &tokio_util::sync::CancellationToken) -> Re
         return Ok(serde_json::to_string(&snapshot())?);
     }
     let manager = current_manager().context("no active agent sessions")?;
-    let session = manager.get(id.context("expected an agent id")?)?;
+    let session = manager.resolve(id.context("expected an agent id or @name")?)?;
     match action {
         "wait" | "report" => collect(&session, action == "wait", cancel),
         "finish" => manager.finish(&session),
@@ -608,9 +720,19 @@ pub fn manage(input: &Value, cancel: &tokio_util::sync::CancellationToken) -> Re
             } else {
                 None
             };
-            work.handoff(apply)
+            let mut val = work.handoff_value(apply)?;
+            val["id"] = json!(session.id.to_string());
+            val["name"] = json!(session.name);
+            Ok(val.to_string())
         }
         _ => bail!("expected list, wait, report, review, apply or finish"),
+    }
+}
+
+pub fn active_checkout_names() -> Vec<String> {
+    match current_manager() {
+        Some(mgr) => mgr.active_checkout_names(),
+        None => Vec::new(),
     }
 }
 
@@ -644,6 +766,15 @@ pub fn attach(id: &str) -> Result<()> {
 
 /// Child-side status/cost/answer report to the parent harness. No-op if not running as a child.
 pub fn report(state: &str, cost: f64, answer: Option<&str>) {
+    send_report(state, cost, answer, None);
+}
+
+/// Child-side live activity report (e.g. current tool or thinking step).
+pub fn report_activity(cost: f64, activity: Option<&str>) {
+    send_report("running", cost, None, activity);
+}
+
+fn send_report(state: &str, cost: f64, answer: Option<&str>, activity: Option<&str>) {
     let (Ok(id), Ok(sock), Ok(token)) = (
         std::env::var(ENV_AGENT_ID),
         std::env::var(ENV_AGENT_SOCK),
@@ -667,6 +798,7 @@ pub fn report(state: &str, cost: f64, answer: Option<&str>) {
             0.0
         },
         answer: answer.map(ToOwned::to_owned),
+        activity: activity.map(|s| s.chars().take(80).collect()),
     };
     let Ok(mut line) = serde_json::to_string(&msg) else {
         return;
@@ -1121,6 +1253,7 @@ mod tests {
             state: "done".into(),
             cost: 9.99,
             answer: Some("forged".into()),
+            activity: None,
         };
         let mut s = ipc::connect_private_socket(&mgr.report_sock_path).unwrap();
         writeln!(s, "{}", serde_json::to_string(&forged).unwrap()).unwrap();
@@ -1130,6 +1263,11 @@ mod tests {
         assert_eq!(snap[0]["state"], "running");
         assert_eq!(snap[0]["cost"], 0.0);
 
+        // Resolve by @name, exact name, and UUID prefix.
+        assert_eq!(mgr.resolve("@fix-auth-bug").unwrap().id, session.id);
+        assert_eq!(mgr.resolve("fix-auth-bug").unwrap().id, session.id);
+        assert_eq!(mgr.resolve(&id[..8]).unwrap().id, session.id);
+
         // Valid token updates state, cost, and answer.
         let valid = ReportMessage {
             id: id.clone(),
@@ -1137,6 +1275,7 @@ mod tests {
             state: "done".into(),
             cost: 0.42,
             answer: Some("all tests pass".into()),
+            activity: None,
         };
         let mut s = ipc::connect_private_socket(&mgr.report_sock_path).unwrap();
         writeln!(s, "{}", serde_json::to_string(&valid).unwrap()).unwrap();
