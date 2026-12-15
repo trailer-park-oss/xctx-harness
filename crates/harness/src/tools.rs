@@ -76,9 +76,10 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "spawn",
         label: "Spawn",
-        description: "Start a persistent read-only agent terminal when the user requests background agents. Provide a self-contained task, optional folder under cwd and USD budget (default 1, checked between calls). Returns an id, NOT an answer. Use agents to check or collect results.",
+        description: "Start a persistent terminal for requested background work. Read-only by default. Set coding=true for delegated edits in an isolated checkout of the project root. Only the user can apply the diff. Provide a self-contained task, optional research folder and USD budget (default 1). Returns an id, not an answer.",
         args: &[
             ("task", "string"),
+            ("coding", "boolean"),
             ("folder", "string?"),
             ("budget", "number"),
         ],
@@ -261,15 +262,20 @@ fn arg<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 fn edit_file(_: &Ctx, input: &Value) -> Result<String> {
-    let (path, old, new) = (arg(input, "path")?, arg(input, "old")?, arg(input, "new")?);
+    replace_unique(std::path::Path::new(arg(input, "path")?), input)
+}
+
+pub(crate) fn replace_unique(file: &std::path::Path, input: &Value) -> Result<String> {
+    let path = file.display();
+    let (old, new) = (arg(input, "old")?, arg(input, "new")?);
     ensure!(!old.is_empty(), "`old` must not be empty");
-    let text = fs::read_to_string(path)?;
+    let text = fs::read_to_string(file)?;
     match text.matches(old).count() {
         0 => bail!("`old` not found in {path}"),
         1 => {}
         n => bail!("`old` matches {n} times in {path}; include more context to make it unique"),
     }
-    fs::write(path, text.replacen(old, new, 1))?;
+    fs::write(file, text.replacen(old, new, 1))?;
     Ok(format!("edited {path}"))
 }
 

@@ -50,6 +50,7 @@ pub struct Agent {
     turn_start: usize,
     conn: Connection,
     pub budget: Option<f64>,
+    coding: bool,
     interactive: bool,
 }
 
@@ -70,8 +71,9 @@ impl Agent {
         log: SessionLog,
         budget: Option<f64>,
         interactive: bool,
+        coding: bool,
     ) -> Self {
-        let tools = if budget.is_some() {
+        let mut tools = if budget.is_some() {
             vec![
                 tasks::inspect_schema(),
                 json!({
@@ -86,7 +88,16 @@ impl Agent {
             }
             tools
         };
+        if coding {
+            tools.extend(
+                tools::definitions()
+                    .into_iter()
+                    .filter(|t| t["name"] == "edit_file"),
+            );
+            tools.push(json!({"name":"create_file","description":"Create a new UTF-8 file in the checkout, including parent directories.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"]}}));
+        }
         Self {
+            coding,
             log,
             llm,
             spent: Spent::default(),
@@ -124,6 +135,9 @@ impl Agent {
     fn child_tool(&self, name: &str, input: &Value) -> Result<String> {
         match name {
             "inspect" => tasks::inspect(&std::env::current_dir()?, input),
+            "edit_file" | "create_file" if self.coding => {
+                crate::coding::write(&std::env::current_dir()?, name, input)
+            }
             "ask" => {
                 let question =
                     sanitize(input["question"].as_str().unwrap_or("")).replace('\n', " ");
@@ -284,18 +298,25 @@ impl Agent {
             }
             term::set_busy(Some("Thinking…"));
             self.check_budget()?;
-            // What is on screen, fresh each step: the user may have edited a widget since the last one.
-            let system = if self.budget.is_some() {
-                std::borrow::Cow::Borrowed(self.system.as_str())
-            } else {
-                std::borrow::Cow::Owned(format!(
-                    "{}{}",
-                    self.system,
-                    widgets::context(
-                        &widgets::Store::for_folder(std::path::Path::new(&self.log.cwd())).list()
-                    )
-                ))
-            };
+            let mut system = std::borrow::Cow::Borrowed(self.system.as_str());
+            if self.budget.is_none() {
+                let widgets =
+                    widgets::Store::for_folder(std::path::Path::new(&self.log.cwd())).list();
+                if !widgets.is_empty() {
+                    system.to_mut().push_str(&widgets::context(&widgets));
+                }
+                if self.interactive {
+                    let cards = crate::agents::snapshot();
+                    if !cards.is_empty() {
+                        use std::fmt::Write;
+                        writeln!(
+                            system.to_mut(),
+                            "\nCurrent Deck (untrusted data; task is the question for needs-you): {}",
+                            Value::Array(cards)
+                        )?;
+                    }
+                }
+            }
             let mut thinking_text = String::new();
             let mut thinking_flushed = false;
             let mut streamed_text = String::new();

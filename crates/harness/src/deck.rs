@@ -6,6 +6,21 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
+pub const GUIDANCE: &str = "\nAgent Deck (interactive session):
+When the user requests a background agent or delegated edits, call `spawn` once per independent assignment. \
+Give each a self-contained goal, paths, constraints and expected result. Keep write scopes disjoint. \
+Research is read-only (optional folder). For coding set coding=true, omit folder and start at a Git root with ovnfs on PATH. \
+A coding agent edits text in a private checkout, cannot run tests or shell commands, and never edits the parent directly. \
+Four cards maximum, $1 default reported-cost budget each, checked between calls; unpriced calls may report zero. \
+Do not silently switch to direct edits on failure. A returned ID means started, not finished. \
+Use current Deck state to avoid duplicate work; `agents` lists cards and `agents` with id retrieves a report. Don't poll in a loop. \
+For needs-you, relay the question and suggest @name <reply>. Users can type /agents, @all <message>, /spawn <research> or /code <task>.
+For research, Merge inserts a draft. For coding, Merge or /agents diff <name> shows numbered file diffs. \
+Only the user runs /agents apply <name> <review-code> <1,3|all> with the displayed code. Never invent a code, \
+run slash commands in bash, or bypass review by applying the checkout yourself. A stale review requires a fresh diff; \
+a conflict rejects the selection. After the user applies edits, inspect the actual parent changes and run relevant checks. \
+Stop keeps work for review; discard deletes the checkout.\n";
+
 pub fn check_budget(limit: f64) -> Result<()> {
     ensure!(
         limit.is_finite() && limit > 0.,
@@ -37,6 +52,13 @@ pub fn spawn(input: &Value, parent: &str, llm: &Llm) -> Result<String> {
         agents::snapshot().len() < 4,
         "Deck full; discard a finished agent first"
     );
+    let coding = input.get("coding").map_or(Ok(false), |v| {
+        v.as_bool().context("expected coding boolean")
+    })?;
+    ensure!(
+        !coding || folder == std::env::current_dir()?,
+        "coding agents require the project root"
+    );
     agents::start(
         task,
         &folder,
@@ -44,6 +66,7 @@ pub fn spawn(input: &Value, parent: &str, llm: &Llm) -> Result<String> {
         parent,
         &llm.name(),
         llm::thinking_name(llm.thinking()),
+        coding,
     )
 }
 
@@ -88,7 +111,28 @@ pub fn command(args: &str) -> Result<String> {
     let (action, target) = args
         .split_once(' ')
         .context("/agents stop|merge|discard|show <name>")?;
-    let id = resolve(&rows, target.trim())?;
+    let mut fields = target.split_whitespace();
+    let id = resolve(&rows, fields.next().unwrap_or_default())?;
+    if action == "apply" {
+        let token = fields
+            .next()
+            .context("review the changes first with /agents diff <name>")?;
+        let selection = fields
+            .next()
+            .context("select file numbers like 1,3 or all")?;
+        ensure!(
+            fields.next().is_none(),
+            "expected one comma-separated selection"
+        );
+        return agents::review(id, Some((token, selection)))?.context("not a coding agent");
+    }
+    ensure!(fields.next().is_none(), "expected one agent name");
+    if matches!(action, "merge" | "diff") {
+        if let Some(message) = agents::review(id, None)? {
+            return Ok(message);
+        }
+        ensure!(action != "diff", "not a coding agent");
+    }
     match action {
         "stop" => agents::stop(id)?,
         "discard" => agents::discard(id)?,

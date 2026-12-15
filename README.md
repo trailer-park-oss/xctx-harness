@@ -105,7 +105,17 @@ Run `/spawn trace how a prompt reaches the model` in an interactive harness. Eac
 
 Type `@` to pick an agent, then send a follow-up or answer a question. `@all` sends to every active agent. `/agents show <name>` prints the answer; `/agents merge <name>` puts it in your draft for review. `/agents stop <name>` ends the process. `/agents discard <name>` removes the card and stops its terminal. Closing the parent ends its children.
 
-The Deck holds four agents. Their model tools can inspect directories and read text under the chosen folder, or ask you a question. They cannot edit or run commands. The `spawn` tool accepts `task`, optional `folder`, and a positive `budget` in USD (default $1). The limit uses reported cost between calls, so the final call can overshoot and unpriced models may report zero. Each terminal also stops requesting work after 40 calls.
+The Deck holds four agents. `/spawn` agents can inspect directories and read text under the chosen folder, or ask you a question. They cannot edit or run commands. The `spawn` tool accepts `task`, optional `folder`, and a positive `budget` in USD (default $1). The limit uses reported cost between calls, so the final call can overshoot and unpriced models may report zero. Each terminal also stops requesting work after 40 calls.
+
+### Coding agents
+
+You can also ask in plain language: “Start two coding agents. Have one update the parser and the other add fixtures. Leave both changes for review.” The interactive harness sees each agent's current state. Ask “Which agents are ready?” or “What does the parser agent need?” For one combined read-only answer, ask for parallel research instead.
+
+From a Git project root with `ovnfs` on PATH, run `/code add input validation to the parser`. Each coding agent starts from a private checkout including your local edits. It can create and edit text files, but cannot run shell commands. The model can request the same mode with `spawn` and `coding: true`.
+
+When the agent finishes, click **Merge** or run `/agents diff <name>` to review the numbered, color-coded file diffs. Nothing changes in your project until you run `/agents apply <name> <review-code> 1,3` with the code shown under the diff. Use `all` for every pending file. Changes stay unstaged. If the agent changes its patch, review again. If a selected file conflicts, the batch is rejected.
+
+`/agents discard <name>` deletes the checkout including unapplied edits. Exiting the parent retains pending work; use `ovnfs ls` to find it. Run the project's checks after applying changes.
 
 ## Tools
 

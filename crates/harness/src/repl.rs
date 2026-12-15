@@ -29,6 +29,21 @@ struct Command {
 
 const COMMANDS: &[Command] = &[
     Command {
+        name: "/code",
+        about: "edit in a private checkout: /code <task> · review with /agents diff <name>",
+        live: None,
+        run: |s, arg| {
+            let id = s
+                .agent
+                .spawn(&serde_json::json!({"task":arg,"coding":true}))?;
+            say(&format!(
+                "  {}  {id} · /agents diff {id}",
+                ui::accent("Coding")
+            ));
+            Ok(true)
+        },
+    },
+    Command {
         name: "/spawn",
         about: "start a read-only terminal: /spawn <task>",
         live: None,
@@ -40,7 +55,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/agents",
-        about: "list agents · stop|show|merge|discard <name> · @name or @all to send",
+        about: "list agents · stop|show|diff|merge|discard <name> · apply <name> <review> <1,3|all>",
         live: Some(|arg| agent_notice(crate::deck::command(arg))),
         run: |_, arg| {
             agent_notice(crate::deck::command(arg));

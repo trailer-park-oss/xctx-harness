@@ -69,6 +69,7 @@ struct RelayState {
 }
 
 struct AgentSession {
+    checkout: Option<Mutex<crate::coding::Checkout>>,
     id: Uuid,
     seq: u64,
     name: String,
@@ -144,6 +145,7 @@ impl AgentSession {
         json!({
             "id": self.id.to_string(),
             "name": self.name,
+            "coding": self.checkout.is_some(),
             "task": if st.state == "needs-you" { st.last_answer.as_deref().unwrap_or(&self.task) } else { &self.task },
             "state": st.state,
             "cost": st.cost,
@@ -187,6 +189,7 @@ impl Manager {
         task: &str,
         folder: &Path,
         mut cmd: Command,
+        checkout: Option<crate::coding::Checkout>,
     ) -> Result<String> {
         let id = Uuid::new_v4();
         let token = Uuid::new_v4().simple().to_string();
@@ -220,6 +223,7 @@ impl Manager {
 
         let initial_task = (!task.trim().is_empty()).then(|| task.to_owned());
         let session = Arc::new(AgentSession {
+            checkout: checkout.map(Mutex::new),
             id,
             seq,
             name,
@@ -299,6 +303,9 @@ impl Manager {
             .remove(&uuid)
             .ok_or_else(|| anyhow!("unknown agent {uuid}"))?;
         session.stop_process();
+        if let Some(work) = &session.checkout {
+            work.lock().unwrap_or_else(|p| p.into_inner()).discard()?;
+        }
         Ok(())
     }
 
@@ -403,6 +410,7 @@ pub fn start(
     parent: &str,
     model: &str,
     thinking: &str,
+    coding: bool,
 ) -> Result<String> {
     crate::deck::check_budget(budget)?;
     ensure!(
@@ -412,7 +420,13 @@ pub fn start(
     );
 
     let exe = std::env::current_exe().context("failed to resolve current harness executable")?;
-    let canonical_folder = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let mgr = ensure_manager()?;
+    let checkout = coding
+        .then(|| crate::coding::Checkout::new(folder))
+        .transpose()?;
+    let canonical_folder = checkout
+        .as_ref()
+        .map_or_else(|| folder.to_owned(), |work| work.path.clone());
 
     let mut cmd = Command::new(exe);
     cmd.arg("--no-sync")
@@ -428,8 +442,28 @@ pub fn start(
         .arg(thinking)
         .current_dir(&canonical_folder);
 
-    let mgr = ensure_manager()?;
-    mgr.start_command(task, &canonical_folder, cmd)
+    if coding {
+        cmd.arg("--coding");
+    }
+    mgr.start_command(task, &canonical_folder, cmd, checkout)
+}
+
+pub fn review(id: &str, apply: Option<(&str, &str)>) -> Result<Option<String>> {
+    let session = current_manager().context("no active sessions")?.get(id)?;
+    let Some(work) = &session.checkout else {
+        return Ok(None);
+    };
+    let mut work = work.lock().unwrap_or_else(|p| p.into_inner());
+    let state = session
+        .state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .state;
+    ensure!(
+        !matches!(state, "running" | "needs-you"),
+        "wait for the agent to finish or stop it before review"
+    );
+    work.review(&session.name, apply).map(Some)
 }
 
 /// Snapshot of all tracked child agents matching the OSC 7772 `agents` contract:
@@ -876,7 +910,7 @@ mod tests {
             "trap 'stty size' WINCH; printf 'BOOT_OK\\n'; while IFS= read -r line; do printf 'ECHO:%s\\n' \"$line\"; done",
         );
 
-        let id = mgr.start_command("", &dir, cmd).unwrap();
+        let id = mgr.start_command("", &dir, cmd, None).unwrap();
         let sock_path = dir.join(format!("{id}.sock"));
 
         // Verify socket permissions are strictly 0600.
@@ -959,7 +993,7 @@ mod tests {
 
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg("sleep 5");
-        let id = mgr.start_command("fix auth bug", &dir, cmd).unwrap();
+        let id = mgr.start_command("fix auth bug", &dir, cmd, None).unwrap();
         let session = mgr.get(&id).unwrap();
 
         // Wrong token must be ignored (prevents cross-session spoofing).
