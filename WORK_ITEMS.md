@@ -76,12 +76,56 @@ Scope: `hypo-core/src/store.rs`, `hypo-core/src/search.rs`.
 ### H-9 Subagents, parallel read-only tools (L)
 - [ ] Run independent `bash` / `memory_search` calls from one model reply in parallel.
 - [ ] `task` tool that runs a subagent with its own context and returns a summary.
+Superseded for the UI by S-1…S-9 below; parallel read-only tools stay here.
 
 ### H-10 MCP client (L)
 - [ ] Start MCP servers from config, expose their tools to the model, route calls and approvals through the H-3 policy.
 
 ### H-11 More providers (M)
 - [ ] `Provider` trait in `llm.rs`; OpenAI-compatible implementation (also covers local servers).
+
+## Planned: surfaces and subagents
+
+Design: [`docs/design/surfaces-and-swarms.excalidraw`](docs/design/surfaces-and-swarms.excalidraw) (open it in excalidraw.com with ⌘O; frame F is the read-me). The script that draws it is next to it (`surfaces-and-swarms.gen.py`). Some items need xctx changes as well (marked xctx).
+
+Idea: one component, a Surface, that can be a widget, an agent (harness) or a browser, at four sizes (chip, card, pane, window). Subagents are terminal sessions shown as a deck of cards on their task's tab in the top bar: stacked spines show state, hover fans them, click peeks a live terminal, drag pins a split, needs-you pops out, finished agents go to a done pile.
+
+Open decisions (frame F): peek size (sheet vs popover), deck scope (per tab vs also global), default budget and what happens at the limit, write scope of folder agents, merge semantics, persistence across restarts.
+
+### S-1 Surface store (M)
+- [ ] Widgets become Surfaces `{id, kind, size, owner, folder, status, body, links, budget}`; keep the per-folder JSON files and read old widget files.
+- [ ] `ui` tool gains `morph` (kind and size); OSC 7772 `surface` and `__xctx_surface__:` replace the widget-only messages.
+Verify: existing widgets still work; a widget turns into a harness pane and back with its id kept.
+
+### S-2 Spawn and headless sessions (L, harness + xctx)
+- [ ] `spawn` tool: task, folder, budget; the child runs `harness --parent <id> --folder <dir>`.
+- [ ] xctx starts the child as a terminal session that is not in the layout; children report status like the parent does.
+Verify: a parent spawns two children, both run, `/agents` lists both with state and cost.
+
+### S-3 The Deck (L, xctx)
+- [ ] Spines on the tab, fan on hover, peek sheet, pin by drag (split, tab, window), drag up to re-stack, needs-you pop, done pile with merge/discard.
+- [ ] Keyboard: hold ⌃ and tap ` to cycle, release to peek, ↓ pin, ⌫ stop, ⌥1…⌥9.
+Verify: every state in frame E is reachable by mouse and keyboard; GPUI tests plus rig screenshots.
+
+### S-4 Talking to agents (M)
+- [ ] Live agents block in the parent transcript (redraws in place; works in plain terminals).
+- [ ] `@name` / `@all` routing in the composer with a mention list; needs-you answerable from the child or the parent.
+Verify: a destructive-step question in a child is answered from the parent.
+
+### S-5 Mission control (M, xctx)
+- [ ] ⌘⇧A grid of live agent terminals: type to filter, ⏎ jump, ⌫ stop.
+
+### S-6 Fork in place (M)
+- [ ] Right-click a message or tool row → Fork; the fork runs on a copy of the context and its answer merges back as one message.
+
+### S-7 Fan-out (M)
+- [ ] Select widget rows, files or transcript lines → template → a child per item → one merged checklist; concurrency limit and shared budget.
+
+### S-8 Relay (M)
+- [ ] Named roles (planner, coder, tester, reviewer) with file artifacts between stages and a review gate back to the coder.
+
+### S-9 Watchers (M, xctx)
+- [ ] A browser or terminal Surface plus a rule xctx checks without the model; the model wakes only when the rule trips, with the evidence attached.
 
 ## Planned: graph-based session
 
