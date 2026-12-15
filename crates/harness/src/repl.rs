@@ -5,8 +5,9 @@ use crate::{
     agent::Agent,
     connect, models, providers,
     term::{self, CommandInfo, Submit},
+    widgets::{self, Store},
 };
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use hypo_core::{store, ui};
 use pi_ai::ModelRegistry;
 use std::{os::unix::fs::PermissionsExt, path::Path};
@@ -62,6 +63,15 @@ const COMMANDS: &[Command] = &[
         about: "show the model, its price, and what this session has used",
         live: Some(|_| status_now()),
         run: |s, _| status(s.agent),
+    },
+    Command {
+        name: "/ui",
+        about: "widgets: `/ui`, `hide`, `show`, `clear`, `check <id> <n>`, `rm <id>`, `detach`",
+        live: Some(ui_command),
+        run: |_, arg| {
+            ui_command(arg);
+            Ok(true)
+        },
     },
     Command {
         name: "/clear",
@@ -158,7 +168,10 @@ pub fn run(agent: &mut Agent, registry: &mut ModelRegistry, header: String) -> R
                 let badges: Vec<String> = images
                     .iter()
                     .enumerate()
-                    .map(|(i, img)| img.badge(i + 1))
+                    .map(|(i, img)| match img.saved_copy().filter(|_| term::in_xctx()) {
+                        Some(path) => term::file_link(&path.to_string_lossy(), &img.badge(i + 1)),
+                        None => img.badge(i + 1),
+                    })
                     .collect();
                 term::note(&term::format_user_turn(&echo, &badges));
                 connect::capture_live_pickers(session.agent, session.registry);
@@ -174,7 +187,11 @@ pub fn run(agent: &mut Agent, registry: &mut ModelRegistry, header: String) -> R
         match result {
             Ok(true) => {}
             Ok(false) => break,
-            Err(error) => say(&format!("  {}", ui::failure(&format!("{error:#}")))),
+            Err(error) => say(&format!(
+                "  {}  {}",
+                ui::failure(&format!("{error:#}")),
+                term::retry_link()
+            )),
         }
     }
     save_history(&history_path, &term::stop());
@@ -196,11 +213,10 @@ fn section(title: &str, rows: &[(String, String)]) {
         .max()
         .unwrap_or(0);
     for (key, about) in rows {
-        say(&format!(
-            "    {}  {}",
-            ui::accent(&ui::pad(key, width)),
-            ui::dim(about)
-        ));
+        // Command names are clickable in xctx: a click runs the command.
+        let shown = ui::accent(&ui::pad(key, width));
+        let shown = if key.starts_with('/') { term::command_link(key, &shown) } else { shown };
+        say(&format!("    {shown}  {}", ui::dim(about)));
     }
 }
 
@@ -280,6 +296,76 @@ fn status(agent: &Agent) -> Result<bool> {
         say(&line);
     }
     Ok(true)
+}
+
+/// `/ui`: look at and change the widgets of this folder.
+fn ui_command(arg: &str) {
+    let store = Store::for_folder(&std::env::current_dir().unwrap_or_default());
+    let mut words = arg.split_whitespace();
+    let result: Result<String> = (|| {
+        Ok(match words.next() {
+            None | Some("list") => {
+                let widgets = store.list();
+                if widgets.is_empty() {
+                    "no widgets".into()
+                } else {
+                    widgets::digest(&widgets)
+                }
+            }
+            Some("hide") => {
+                term::set_widgets_hidden(true);
+                "panel hidden (`/ui show` brings it back)".into()
+            }
+            Some("show") => {
+                term::set_widgets_hidden(false);
+                "panel shown".into()
+            }
+            Some("mouse") => match words.next() {
+                Some("on") => {
+                    term::set_mouse(true);
+                    "mouse on: click items to cycle, titles to fold, ✕ to remove (the wheel and text selection go to the panel until /ui mouse off; hold Shift to select)".into()
+                }
+                Some("off") => {
+                    term::set_mouse(false);
+                    "mouse off".into()
+                }
+                _ => bail!("usage: /ui mouse on|off"),
+            },
+            Some("clear") => {
+                store.clear();
+                "removed all widgets".into()
+            }
+            Some("rm") => {
+                let id = words.next().context("usage: /ui rm <id>")?;
+                store.remove(id)?;
+                format!("removed `{id}`")
+            }
+            Some("check") => {
+                let (Some(id), Some(n)) = (words.next(), words.next()) else {
+                    bail!("usage: /ui check <id> <n>");
+                };
+                let n: usize = n.parse().context("<n> is the item number, starting at 1")?;
+                let widget = store.get(id)?;
+                let current = n
+                    .checked_sub(1)
+                    .and_then(|i| widget.items.get(i))
+                    .with_context(|| format!("`{id}` has {} items; there is no item {n}", widget.items.len()))?
+                    .status;
+                let widget = store.set_status(id, n, current.cycle(), "user")?;
+                widgets::digest(&[widget])
+            }
+            Some("detach") => format!(
+                "run in another pane:\n  HARNESS_WIDGETS={} harness ui watch",
+                store.dir().display()
+            ),
+            Some(other) => bail!("unknown /ui option `{other}`"),
+        })
+    })();
+    match result {
+        Ok(text) => say(text.trim_end()),
+        Err(e) => say(&ui::red(&format!("  {e}"))),
+    }
+    term::refresh_widgets();
 }
 
 fn say(text: &str) {

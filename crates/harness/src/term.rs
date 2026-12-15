@@ -9,22 +9,27 @@
 //! When not started (one-shot mode, or no terminal) output goes straight to stdout/stderr
 //! and the steering functions are no-ops.
 
-use crate::{image::ImageAttachment, models};
+use crate::{
+    image::ImageAttachment,
+    models,
+    widgets::{self, Store, Widget},
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    cursor,
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind},
     terminal,
 };
 use hypo_core::ui;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     io::{self, Write},
     sync::{
         Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub struct PromptInput {
@@ -67,6 +72,8 @@ struct State {
     pending: String,
     input: Vec<char>,
     cursor: usize,
+    /// The other end of the selection in `input` (xctx's mouse, or Shift+arrows); `None` when nothing is selected.
+    anchor: Option<usize>,
     images: Vec<ImageAttachment>,
     history: Vec<String>,
     browsing: Option<usize>,
@@ -91,7 +98,53 @@ struct State {
     live_run: Option<String>,
     /// A question (`ask`) or picker (`select`) waiting for an answer.
     modal: Option<Modal>,
+    /// The folder's widgets, shown as a panel above the prompt.
+    widgets: Vec<Widget>,
+    widgets_hidden: bool,
+    /// `Store::stamp()` when `widgets` was loaded, so the ticker only re-reads on a change.
+    widgets_stamp: WidgetStamp,
+    /// Ids of the widgets folded to their title row.
+    collapsed: HashSet<String>,
+    /// `/ui mouse on` turns clicking on. Off by default: mouse reporting takes the wheel and text
+    /// selection away from the terminal.
+    mouse_on: bool,
+    /// Whether mouse reporting is currently on in the terminal.
+    mouse_active: bool,
+    /// What each drawn panel row stands for (hit, ✕ column), top row first.
+    panel_hits: Vec<(widgets::Hit, Option<usize>)>,
 }
+
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1000l\x1b[?1006l";
+
+/// What a click on the panel does.
+#[derive(Debug, PartialEq, Eq)]
+enum ClickAction {
+    Cycle(usize, usize),
+    Toggle(usize),
+    Remove(usize),
+}
+
+/// Maps a click at (`row`, `col`) to an action, given the absolute `top` row of the panel and the
+/// drawn rows. The `✕` is the last cell of a title row, with a column of slack to its left.
+fn hit_test(
+    row: usize,
+    col: usize,
+    top: usize,
+    hits: &[(widgets::Hit, Option<usize>)],
+) -> Option<ClickAction> {
+    let (hit, close) = *hits.get(row.checked_sub(top)?)?;
+    match hit {
+        widgets::Hit::None => None,
+        widgets::Hit::Item(w, i) => Some(ClickAction::Cycle(w, i)),
+        widgets::Hit::Title(w) => match close {
+            Some(c) if col + 1 >= c => Some(ClickAction::Remove(w)),
+            _ => Some(ClickAction::Toggle(w)),
+        },
+    }
+}
+
+type WidgetStamp = (Option<SystemTime>, usize);
 
 enum TranscriptEntry {
     Text(String),
@@ -285,9 +338,144 @@ fn emit_xctx_status(status: &Status, busy: Option<&str>) {
 }
 
 fn restore() {
-    let _ = io::stdout().write_all(b"\x1b[?2004l\x1b[?25h");
+    let _ = io::stdout().write_all(b"\x1b[?2004l\x1b[?25h\x1b[?1000l\x1b[?1006l");
     let _ = io::stdout().flush();
     let _ = terminal::disable_raw_mode();
+}
+
+fn widget_store() -> Store {
+    Store::for_folder(&std::env::current_dir().unwrap_or_default())
+}
+
+/// Reloads the widgets from disk into the panel, tells xctx, and redraws.
+fn load_widgets(term: &Term, store: &Store) {
+    let stamp = store.stamp();
+    let list = store.list();
+    let hidden = {
+        let mut state = lock(term);
+        state.widgets = list.clone();
+        state.widgets_stamp = stamp;
+        state.widgets_hidden
+    };
+    emit_widgets(store, if hidden { &[] } else { &list });
+    redraw(term, "");
+}
+
+/// Sends the widgets to xctx (`OSC 7772 widgets`), which draws them as native cards pinned to the top of the
+/// pane. Clicks on them come back as `__xctx_widget__:` pastes, handled by [`widget_click`]. An empty list
+/// hides the cards.
+fn emit_widgets(store: &Store, list: &[Widget]) {
+    if !in_xctx() {
+        return;
+    }
+    let payload = serde_json::json!({ "dir": store.dir().to_string_lossy(), "widgets": list });
+    let seq = format!("\x1b]7772;widgets\x1f{}\x07", STANDARD.encode(payload.to_string()));
+    let mut stdout = io::stdout().lock();
+    let _ = stdout.write_all(seq.as_bytes());
+    let _ = stdout.flush();
+}
+
+/// An edit made on one of xctx's native widget cards. The message is either the JSON the `ui` tool takes
+/// (`{"action":"add","id":"demo","items":["…"]}`: add, set, edit, delete, move, create, update, remove), or the
+/// short forms `cycle\x1f<id>\x1f<item from 1>` and `remove\x1f<id>`. Saved as the user's edit, so the agent sees it.
+fn widget_click(term: &Term, message: &str) {
+    let store = widget_store();
+    let message = message.trim();
+    if message.starts_with('{') {
+        if let Ok(input) = serde_json::from_str::<serde_json::Value>(message)
+            && input["action"].as_str().is_some_and(|a| a != "list" && a != "read")
+            && let Err(error) = store.apply(&input, "user")
+        {
+            lock(term).flash = Some((format!("{error:#}"), Instant::now()));
+        }
+        load_widgets(term, &store);
+        return;
+    }
+    let mut parts = message.split('\x1f');
+    let (action, id) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let id = widgets::slug(id);
+    match action {
+        "cycle" => {
+            if let (Some(n), Ok(widget)) = (parts.next().and_then(|n| n.parse::<usize>().ok()), store.get(&id))
+                && let Some(item) = n.checked_sub(1).and_then(|i| widget.items.get(i))
+            {
+                let _ = store.set_status(&id, n, item.status.cycle(), "user");
+            }
+        }
+        "remove" => {
+            let _ = store.remove(&id);
+        }
+        _ => return,
+    }
+    load_widgets(term, &store);
+}
+
+/// Reloads the widget panel after a widget changed, and redraws.
+pub fn refresh_widgets() {
+    let Some(term) = active() else { return };
+    load_widgets(term, &widget_store());
+}
+
+/// Shows or hides the widget panel (`/ui hide`, `/ui show`).
+pub fn set_widgets_hidden(hidden: bool) {
+    let Some(term) = active() else { return };
+    lock(term).widgets_hidden = hidden;
+    load_widgets(term, &widget_store());
+}
+
+/// Turns clicking on the widget panel on or off (`/ui mouse on|off`).
+pub fn set_mouse(on: bool) {
+    let Some(term) = active() else { return };
+    lock(term).mouse_on = on;
+    redraw(term, "");
+}
+
+/// Applies a click on the panel, then reloads the widgets and redraws.
+fn click(term: &'static Term, row: usize, col: usize) {
+    if lock(term).panel_hits.is_empty() {
+        return;
+    }
+    // The live area's top is unknown (it is inline), so ask where the parked cursor is.
+    let Ok((_, cursor_row)) = cursor::position() else { return };
+    let action = {
+        let state = lock(term);
+        let top = usize::from(cursor_row).saturating_sub(state.rows_above_cursor);
+        hit_test(row, col, top, &state.panel_hits).and_then(|a| {
+            let id = |w: usize| state.widgets.get(w).map(|w| w.id.clone());
+            Some(match a {
+                ClickAction::Cycle(w, i) => {
+                    let widget = state.widgets.get(w)?;
+                    (id(w)?, Some((i, widget.items.get(i)?.status.cycle())), false)
+                }
+                ClickAction::Toggle(w) => (id(w)?, None, false),
+                ClickAction::Remove(w) => (id(w)?, None, true),
+            })
+        })
+    };
+    let Some((id, cycle, remove)) = action else { return };
+    let store = widget_store();
+    if remove {
+        let _ = store.remove(&id);
+    } else if let Some((i, status)) = cycle {
+        let _ = store.set_status(&id, i + 1, status, "user");
+    } else {
+        let mut state = lock(term);
+        if !state.collapsed.remove(&id) {
+            state.collapsed.insert(id);
+        }
+    }
+    load_widgets(term, &store);
+}
+
+/// Picks up widget changes made elsewhere (a detached viewer, another session). The disk is read
+/// only when the folder's stamp moved.
+fn poll_widgets(term: &Term) {
+    let store = widget_store();
+    let stamp = store.stamp();
+    if stamp == lock(term).widgets_stamp {
+        return;
+    }
+    load_widgets(term, &store);
 }
 
 /// Model text: stdout when not started.
@@ -395,6 +583,125 @@ pub fn status_snapshot() -> Option<Status> {
 }
 
 /// Wrap `label` in an OSC 8 hyperlink that xctx turns into a click action.
+/// Prompts echoed into the transcript, so their "Edit" link can put one back in the composer.
+static PROMPTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A clickable `label` in xctx that sends `payload` back to the harness (as a `__xctx_action__:` paste, handled
+/// by [`harness_action`]). Elsewhere there is nothing to click, so it is left out.
+pub fn harness_link(payload: &str, label: &str) -> String {
+    if !in_xctx() {
+        return String::new();
+    }
+    let encoded: String = payload
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    action_link(&format!("xctx://harness/{encoded}"), label)
+}
+
+/// `label` as a link that runs the slash command `command` (`/login`); plain `label` outside xctx.
+pub fn command_link(command: &str, label: &str) -> String {
+    match harness_link(&format!("run\x1f{command}"), label) {
+        link if link.is_empty() => label.to_owned(),
+        link => link,
+    }
+}
+
+/// "Retry" after a turn was interrupted or failed: sends the last prompt again (xctx only).
+pub fn retry_link() -> String {
+    harness_link("retry", &fg_rgb(46, 168, 255, "↻ Retry"))
+}
+
+/// A click on a [`harness_link`]: `edit\x1f<n>` puts prompt `n` back in the composer, `copy\x1f<n>` copies code
+/// block `n` to the clipboard (`OSC 52`).
+fn harness_action(term: &Term, message: &str) {
+    let mut parts = message.trim().split('\x1f');
+    let (action, n) = (parts.next().unwrap_or(""), parts.next().and_then(|n| n.parse::<usize>().ok()));
+    match (action, n) {
+        ("edit", Some(n)) => {
+            let Some(text) = PROMPTS.lock().unwrap_or_else(|p| p.into_inner()).get(n).cloned() else { return };
+            let mut state = lock(term);
+            state.input = text.chars().collect();
+            state.cursor = state.input.len();
+            state.anchor = None;
+            state.browsing = None;
+        }
+        ("copy", Some(n)) => {
+            let Some(code) = crate::render::code_block(n) else { return };
+            let seq = format!("\x1b]52;c;{}\x07", STANDARD.encode(code.as_bytes()));
+            let mut stdout = io::stdout().lock();
+            let _ = stdout.write_all(seq.as_bytes());
+            let _ = stdout.flush();
+            lock(term).flash = Some(("Copied to the clipboard".into(), Instant::now()));
+        }
+        ("help", _) => {
+            run_command("/help".into());
+            return;
+        }
+        // Only the harness's own commands, never arbitrary text: the payload came through the terminal.
+        ("run", _) => {
+            let command = message.trim().split('\x1f').nth(1).unwrap_or("").trim().to_owned();
+            let name = command.split_whitespace().next().unwrap_or("");
+            if lock(term).commands.iter().any(|c| c.name == name) {
+                run_command(command);
+            }
+            return;
+        }
+        ("retry", _) => {
+            let last = PROMPTS.lock().unwrap_or_else(|p| p.into_inner()).last().cloned();
+            if let Some(text) = last.filter(|t| !t.starts_with('/')) {
+                run_command(text);
+            }
+            return;
+        }
+        ("unsteer", Some(i)) => {
+            let mut state = lock(term);
+            if i < state.steer.len() {
+                state.steer.remove(i);
+            }
+        }
+        ("unqueue", Some(i)) => {
+            let mut state = lock(term);
+            if i < state.queue.len() {
+                state.queue.remove(i);
+            }
+        }
+        ("editqueue", Some(i)) => {
+            let mut state = lock(term);
+            if let Some(text) = state.queue.remove(i) {
+                state.input = text.chars().collect();
+                state.cursor = state.input.len();
+                state.anchor = None;
+            }
+        }
+        _ => return,
+    }
+    redraw(term, "");
+}
+
+/// `label` as a link to the file at `path` (xctx opens it on a click while the harness runs; other terminals on
+/// ⌘-click). Relative paths resolve against the working directory.
+pub fn file_link(path: &str, label: &str) -> String {
+    let path = std::path::Path::new(path);
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let encoded: String = full
+        .to_string_lossy()
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    action_link(&format!("file://{encoded}"), label)
+}
+
 pub fn action_link(target: &str, label: &str) -> String {
     format!("\x1b]8;;{target}\x1b\\{label}\x1b]8;;\x1b\\")
 }
@@ -730,11 +1037,12 @@ fn format_xctx_composer(state: &State) -> String {
         .map(|(msg, _)| msg.as_str())
         .unwrap_or("");
     format!(
-        "\x1b]7772;composer\x1f{encoded}\x1f{}\x1f{secret}\x1f{}\x1f{}\x1f{images}\x1f{}\x07",
+        "\x1b]7772;composer\x1f{encoded}\x1f{}\x1f{secret}\x1f{}\x1f{}\x1f{images}\x1f{}\x1f{}\x07",
         state.cursor,
         clean_field(&hint),
         clean_field(&modal_title),
         clean_field(flash),
+        state.anchor.map_or_else(String::new, |a| a.to_string()),
     )
 }
 
@@ -810,6 +1118,48 @@ fn erase(buf: &mut String, state: &State) {
 fn draw(buf: &mut String, state: &mut State, cols: usize) {
     let line_cols = cols - 1;
     let mut rows = 0;
+    // xctx draws the widgets natively (see `emit_widgets`), so the grid keeps only the conversation.
+    let panel_on = !state.widgets.is_empty() && !state.widgets_hidden && !in_xctx();
+    let want_mouse = panel_on && state.mouse_on;
+    if want_mouse != state.mouse_active {
+        buf.push_str(if want_mouse { MOUSE_ON } else { MOUSE_OFF });
+        state.mouse_active = want_mouse;
+    }
+    state.panel_hits.clear();
+    if panel_on {
+        let height = terminal::size().map_or(24, |(_, h)| usize::from(h));
+        let max = height / 3;
+        let mut panel = widgets::render_rows(&state.widgets, line_cols, None, &state.collapsed);
+        let more = (panel.len() > max && max > 0).then(|| panel.len() - (max - 1));
+        if max > 0 {
+            panel.truncate(if more.is_some() { max - 1 } else { max });
+        } else {
+            panel.clear();
+        }
+        for row in panel {
+            buf.push_str(&row.text);
+            buf.push_str("\x1b[0m\r\n");
+            state.panel_hits.push((row.hit, row.close_col));
+            rows += 1;
+        }
+        if let Some(hidden) = more {
+            buf.push_str(&ui::dim(&format!("  … {hidden} more")));
+            buf.push_str("\x1b[0m\r\n");
+            state.panel_hits.push((widgets::Hit::None, None));
+            rows += 1;
+        }
+        if want_mouse && line_cols >= 50 {
+            let hint = " click ✓ items · ▾ fold · ✕ remove ";
+            let rest = line_cols.saturating_sub(2 + ui::display_width(hint));
+            buf.push_str(&fg_rgb(52, 58, 72, "──"));
+            buf.push_str(&ui::dim(hint));
+            buf.push_str(&fg_rgb(52, 58, 72, &"─".repeat(rest)));
+        } else {
+            buf.push_str(&hairline(line_cols));
+        }
+        buf.push_str("\r\n");
+        rows += 1;
+    }
     if !state.pending.is_empty() {
         buf.push_str(&state.pending);
         buf.push_str("\x1b[0m\r\n");
@@ -820,22 +1170,26 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
         buf.push_str("\r\n");
         rows += 1;
     };
-    for text in &state.steer {
-        let body = ui::fit(&flat(text), line_cols.saturating_sub(12));
+    // In xctx each waiting message can be dropped (✕) or, if queued, pulled back to edit.
+    let drop_link = |kind: &str, i: usize| harness_link(&format!("{kind}\x1f{i}"), &ui::dim("✕"));
+    for (i, text) in state.steer.iter().enumerate() {
+        let body = ui::fit(&flat(text), line_cols.saturating_sub(16));
         line(
             buf,
-            format!("  {} {}  {}", ui::accent("↳"), ui::dim("steer"), body),
+            format!("  {} {}  {}  {}", ui::accent("↳"), ui::dim("steer"), body, drop_link("unsteer", i)),
         );
     }
-    for text in &state.queue {
-        let body = ui::fit(&flat(text), line_cols.saturating_sub(13));
+    for (i, text) in state.queue.iter().enumerate() {
+        let body = ui::fit(&flat(text), line_cols.saturating_sub(24));
+        let edit = harness_link(&format!("editqueue\x1f{i}"), &ui::dim("Edit"));
         line(
             buf,
             format!(
-                "  {} {}  {}",
+                "  {} {}  {}  {edit}  {}",
                 ui::dim("⇥"),
                 ui::dim("queued"),
-                ui::dim(&body)
+                ui::dim(&body),
+                drop_link("unqueue", i)
             ),
         );
     }
@@ -1066,12 +1420,21 @@ pub(crate) fn format_user_turn(text: &str, badges: &[String]) -> String {
         let joined = badges.join("  ");
         out.push_str(&format!("  {rail} {}\n", fg_rgb(103, 210, 232, &joined)));
     }
-    for raw in text.lines() {
+    // In xctx the first line ends in an "Edit" link that puts the prompt back in the composer.
+    let edit = (in_xctx() && !text.trim().is_empty()).then(|| {
+        let mut prompts = PROMPTS.lock().unwrap_or_else(|p| p.into_inner());
+        prompts.push(text.to_owned());
+        harness_link(&format!("edit\x1f{}", prompts.len() - 1), "\x1b[22;38;2;120;128;148m↺ Edit")
+    });
+    for (i, raw) in text.lines().enumerate() {
         if color_on() {
-            let pad = width.saturating_sub(ui::display_width(raw) + 2);
+            let link = edit.as_ref().filter(|_| i == 0);
+            let tail = if link.is_some() { 7 } else { 0 };
+            let pad = width.saturating_sub(ui::display_width(raw) + 2 + tail);
             out.push_str(&format!(
-                "  \x1b[48;2;28;32;41m\x1b[38;2;46;168;255m┃\x1b[0m\x1b[48;2;28;32;41m\x1b[1;38;2;232;236;244m {raw}{}\x1b[0m\n",
-                " ".repeat(pad.min(width))
+                "  \x1b[48;2;28;32;41m\x1b[38;2;46;168;255m┃\x1b[0m\x1b[48;2;28;32;41m\x1b[1;38;2;232;236;244m {raw}{}{}\x1b[0m\n",
+                " ".repeat(pad.min(width)),
+                link.map_or_else(String::new, |l| format!("{l} "))
             ));
         } else {
             out.push_str(&format!("  | {raw}\n"));
@@ -1355,6 +1718,19 @@ fn read_keys(term: &'static Term, tx: mpsc::Sender<Submit>) {
                     }
                 }
                 Ok(Event::Paste(text)) => {
+                    if let Some(message) = text.strip_prefix("__xctx_input__:") {
+                        input_message(&mut lock(term), message);
+                        redraw(term, "");
+                        continue;
+                    }
+                    if let Some(message) = text.strip_prefix("__xctx_action__:") {
+                        harness_action(term, message);
+                        continue;
+                    }
+                    if let Some(message) = text.strip_prefix("__xctx_widget__:") {
+                        widget_click(term, message);
+                        continue;
+                    }
                     if let Some(id) = text.strip_prefix("__xctx_toggle__:") {
                         let id = id.trim();
                         let mut toggled = false;
@@ -1390,6 +1766,11 @@ fn read_keys(term: &'static Term, tx: mpsc::Sender<Submit>) {
                     redraw(term, "");
                 }
                 Ok(Event::Resize(..)) => redraw(term, ""),
+                Ok(Event::Mouse(m)) => {
+                    if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                        click(term, usize::from(m.row), usize::from(m.column));
+                    }
+                }
                 Ok(_) => {}
                 Err(_) => return,
             },
@@ -1399,6 +1780,7 @@ fn read_keys(term: &'static Term, tx: mpsc::Sender<Submit>) {
                     state.frame += 1;
                     state.busy.is_some()
                 };
+                poll_widgets(term);
                 if busy {
                     redraw(term, "");
                 }
@@ -1408,7 +1790,48 @@ fn read_keys(term: &'static Term, tx: mpsc::Sender<Submit>) {
     }
 }
 
+/// Removes the selected text, if any; `true` when something was selected.
+fn take_selection(state: &mut State) -> bool {
+    let len = state.input.len();
+    let Some(anchor) = state.anchor.take().map(|a| a.min(len)) else { return false };
+    let cursor = state.cursor.min(len);
+    if anchor == cursor {
+        return false;
+    }
+    let (start, end) = (anchor.min(cursor), anchor.max(cursor));
+    state.input.drain(start..end);
+    state.cursor = start;
+    state.browsing = None;
+    true
+}
+
+/// `__xctx_input__:{"cursor":C,"anchor":A}` places the caret and selection (char indexes, clamped);
+/// `{"cut":true}` deletes the selection (xctx has already copied it).
+fn input_message(state: &mut State, message: &str) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(message.trim()) else { return };
+    let len = state.input.len();
+    if v["cut"].as_bool() == Some(true) {
+        take_selection(state);
+        return;
+    }
+    // The ✕ on an attached image's chip in xctx's composer.
+    if let Some(n) = v["remove_image"].as_u64() {
+        if (n as usize) < state.images.len() {
+            state.images.remove(n as usize);
+        }
+        return;
+    }
+    if let Some(cursor) = v["cursor"].as_u64() {
+        state.cursor = (cursor as usize).min(len);
+        state.anchor = v["anchor"]
+            .as_u64()
+            .map(|a| (a as usize).min(len))
+            .filter(|&a| a != state.cursor);
+    }
+}
+
 fn insert(state: &mut State, c: char) {
+    take_selection(state);
     let at = state.cursor;
     state.input.insert(at, c);
     state.cursor += 1;
@@ -1423,11 +1846,6 @@ fn handle_key(term: &Term, key: KeyEvent) -> (Option<Submit>, bool) {
     let busy = state.busy.is_some();
     let cancel_key =
         key.code == KeyCode::Esc || (ctrl && matches!(key.code, KeyCode::Char('c' | 'd')));
-    let exit = || {
-        term.exiting.store(true, Ordering::SeqCst);
-        crate::interrupt::cancel();
-        (Some(Submit::Exit), false)
-    };
     if !(ctrl && key.code == KeyCode::Char('c')) {
         state.quit_armed = false;
     }
@@ -1515,6 +1933,34 @@ fn handle_key(term: &Term, key: KeyEvent) -> (Option<Submit>, bool) {
         }
     }
     state.menu_index = 0;
+    // Shift+arrows/Home/End extend the selection; any other key ends it (edits consume it first).
+    let extending = key.modifiers.contains(KeyModifiers::SHIFT)
+        && (matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End)
+            || (alt && matches!(key.code, KeyCode::Char('B' | 'F'))));
+    if extending && state.anchor.is_none() {
+        state.anchor = Some(state.cursor);
+    }
+    let outcome = edit_key(term, state, key, ctrl, alt, busy);
+    if !extending || state.anchor == Some(state.cursor) {
+        state.anchor = None;
+    }
+    outcome
+}
+
+/// The prompt-editing keys (everything once modals and menus had their turn).
+fn edit_key(
+    term: &Term,
+    state: &mut State,
+    key: KeyEvent,
+    ctrl: bool,
+    alt: bool,
+    busy: bool,
+) -> (Option<Submit>, bool) {
+    let exit = || {
+        term.exiting.store(true, Ordering::SeqCst);
+        crate::interrupt::cancel();
+        (Some(Submit::Exit), false)
+    };
     match key.code {
         KeyCode::Char('o') if ctrl => {
             state.expanded = !state.expanded;
@@ -1627,14 +2073,28 @@ fn handle_key(term: &Term, key: KeyEvent) -> (Option<Submit>, bool) {
                 state.images.clear();
             }
         }
-        KeyCode::Backspace => {
+        KeyCode::Backspace if !alt => {
             if state.input.is_empty() && !state.images.is_empty() {
                 state.images.pop();
-            } else {
+            } else if !take_selection(state) {
                 backspace(state);
             }
         }
-        KeyCode::Delete => delete(state),
+        KeyCode::Delete => {
+            if !take_selection(state) {
+                delete(state);
+            }
+        }
+        // Option+←/→ (also sent as ⌥b / ⌥f) move by word, as in every macOS text field.
+        KeyCode::Left if alt => state.cursor = word_left(&state.input, state.cursor),
+        KeyCode::Right if alt => state.cursor = word_right(&state.input, state.cursor),
+        KeyCode::Char('b' | 'B') if alt => state.cursor = word_left(&state.input, state.cursor),
+        KeyCode::Char('f' | 'F') if alt => state.cursor = word_right(&state.input, state.cursor),
+        KeyCode::Backspace if alt => {
+            if !take_selection(state) {
+                delete_word(state);
+            }
+        }
         KeyCode::Left => state.cursor = state.cursor.saturating_sub(1),
         KeyCode::Right => state.cursor = (state.cursor + 1).min(state.input.len()),
         KeyCode::Up => {
@@ -1688,7 +2148,30 @@ fn delete(state: &mut State) {
 fn clear_input(state: &mut State) {
     state.input.clear();
     state.cursor = 0;
+    state.anchor = None;
     state.browsing = None;
+}
+
+/// The start of the word before `at` (skipping the spaces before it).
+fn word_left(input: &[char], mut at: usize) -> usize {
+    while at > 0 && !input[at - 1].is_alphanumeric() {
+        at -= 1;
+    }
+    while at > 0 && input[at - 1].is_alphanumeric() {
+        at -= 1;
+    }
+    at
+}
+
+/// The end of the word after `at`.
+fn word_right(input: &[char], mut at: usize) -> usize {
+    while at < input.len() && !input[at].is_alphanumeric() {
+        at += 1;
+    }
+    while at < input.len() && input[at].is_alphanumeric() {
+        at += 1;
+    }
+    at
 }
 
 fn delete_word(state: &mut State) {
@@ -1707,6 +2190,71 @@ fn delete_word(state: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn typed(text: &str) -> State {
+        let mut state = State::default();
+        for c in text.chars() {
+            insert(&mut state, c);
+        }
+        state
+    }
+
+    #[test]
+    fn a_selection_is_replaced_by_typing_and_removed_by_cut_or_backspace() {
+        let mut state = typed("hello brave world");
+        input_message(&mut state, r#"{"cursor":11,"anchor":6}"#);
+        assert_eq!((state.cursor, state.anchor), (11, Some(6)));
+        insert(&mut state, 'n');
+        assert_eq!(state.input.iter().collect::<String>(), "hello n world");
+        assert_eq!(state.anchor, None);
+        input_message(&mut state, r#"{"cursor":99,"anchor":0}"#);
+        assert_eq!(state.cursor, state.input.len(), "clamped");
+        input_message(&mut state, r#"{"cut":true}"#);
+        assert!(state.input.is_empty());
+        let mut state = typed("abc");
+        input_message(&mut state, r#"{"cursor":1}"#);
+        assert_eq!((state.cursor, state.anchor), (1, None));
+        input_message(&mut state, r#"{"cursor":2,"anchor":2}"#);
+        assert_eq!(state.anchor, None, "an empty selection is none");
+        input_message(&mut state, "not json");
+        assert_eq!(state.cursor, 2);
+    }
+
+    #[test]
+    fn option_arrows_move_by_word() {
+        let input: Vec<char> = "fix the  parser, now".chars().collect();
+        assert_eq!(word_left(&input, input.len()), 17);
+        assert_eq!(word_left(&input, 17), 9);
+        assert_eq!(word_right(&input, 0), 3);
+        assert_eq!(word_right(&input, 3), 7);
+        assert_eq!(word_right(&input, 15), input.len());
+    }
+
+    #[test]
+    fn the_composer_sequence_carries_the_anchor() {
+        let mut state = typed("abc");
+        assert!(format_xctx_composer(&state).ends_with("\x1f\x07"));
+        input_message(&mut state, r#"{"cursor":3,"anchor":1}"#);
+        assert!(format_xctx_composer(&state).ends_with("\x1f1\x07"));
+    }
+
+    #[test]
+    fn clicks_map_to_panel_actions() {
+        use widgets::Hit;
+        let hits = [
+            (Hit::Title(0), Some(30)),
+            (Hit::Item(0, 0), None),
+            (Hit::Item(0, 1), None),
+            (Hit::None, None),
+        ];
+        assert_eq!(hit_test(10, 5, 10, &hits), Some(ClickAction::Toggle(0)));
+        assert_eq!(hit_test(10, 29, 10, &hits), Some(ClickAction::Remove(0)));
+        assert_eq!(hit_test(10, 28, 10, &hits), Some(ClickAction::Toggle(0)));
+        assert_eq!(hit_test(12, 0, 10, &hits), Some(ClickAction::Cycle(0, 1)));
+        assert_eq!(hit_test(13, 0, 10, &hits), None);
+        assert_eq!(hit_test(14, 0, 10, &hits), None); // the hairline or below
+        assert_eq!(hit_test(9, 0, 10, &hits), None); // above the panel
+    }
 
     #[test]
     fn resuming_a_paused_queue_takes_the_next_item() {

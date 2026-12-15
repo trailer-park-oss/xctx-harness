@@ -9,7 +9,7 @@ use crate::{
     models::{self, Spent},
     render::Markdown,
     session::{self, SessionLog},
-    term, tools,
+    term, tools, widgets,
 };
 use anyhow::{Result, bail};
 use hypo_core::{store::Connection, ui};
@@ -150,7 +150,7 @@ impl Agent {
             ),
         }
         if matches!(completed, Ok(false)) {
-            term::note(&format!("  {}\n", ui::yellow("■ Interrupted")));
+            term::note(&format!("  {}  {}\n", ui::yellow("■ Interrupted"), term::retry_link()));
         }
         if completed.is_ok() {
             let secs = started.elapsed().as_secs_f64();
@@ -202,6 +202,12 @@ impl Agent {
                 return Ok(false);
             }
             term::set_busy(Some("Thinking…"));
+            // What is on screen, fresh each step: the user may have edited a widget since the last one.
+            let system = format!(
+                "{}{}",
+                self.system,
+                widgets::context(&widgets::Store::for_folder(std::path::Path::new(&self.log.cwd())).list())
+            );
             let mut thinking_text = String::new();
             let mut thinking_flushed = false;
             let mut streamed_text = String::new();
@@ -209,7 +215,7 @@ impl Agent {
             let reply =
                 self.llm
                     .complete(
-                        &self.system,
+                        &system,
                         &self.messages,
                         &self.tools,
                         cancel,
@@ -574,19 +580,26 @@ fn emit_tool_row(
     };
     term::emit_card(&id, "tool", label(name), first_arg, card_status, &card_body);
 
-    let expanded_header = format!(
-        "\n  {}\n",
-        term::action_link(
-            &link_target,
-            &format!(
-                "{} {} {} {}",
-                term::fg_rgb(46, 168, 255, "▾"),
-                ui::bold(&ui::pad(label(name), 6)),
-                term::fg_rgb(156, 163, 176, &ui::fit(first_arg, width)),
-                summary_tag
-            )
+    // The chevron and label toggle the row; a file path opens the file instead.
+    let is_path = name == "edit_file" && !first_arg.is_empty();
+    let header = |chevron: &str, arg_cols: usize| {
+        let arg = term::fg_rgb(156, 163, 176, &ui::fit(first_arg, arg_cols));
+        let arg = if is_path {
+            term::file_link(first_arg, &format!("\x1b[4m{arg}\x1b[24m"))
+        } else {
+            term::action_link(&link_target, &arg)
+        };
+        format!(
+            "\n  {} {} {}\n",
+            term::action_link(
+                &link_target,
+                &format!("{} {}", term::fg_rgb(46, 168, 255, chevron), ui::bold(&ui::pad(label(name), 6)))
+            ),
+            arg,
+            term::action_link(&link_target, &summary_tag)
         )
-    );
+    };
+    let expanded_header = header("▾", width);
     let mut expanded_body = String::new();
     if name == "edit_file" {
         expanded_body.push_str(&diff_preview(arg("old"), arg("new")));
@@ -595,7 +608,7 @@ fn emit_tool_row(
             expanded_body.push_str(&format!(
                 "  {} {}\n",
                 term::fg_rgb(52, 58, 72, "│"),
-                term::fg_rgb(156, 163, 176, path)
+                term::file_link(path, &term::fg_rgb(156, 163, 176, path))
             ));
             expanded_body.push_str(&diff_preview(before, after));
         }
@@ -603,19 +616,7 @@ fn emit_tool_row(
     expanded_body.push_str(&summarize(name, outcome));
 
     let arg_w = width.saturating_sub(24).max(16);
-    let collapsed = format!(
-        "\n  {}\n",
-        term::action_link(
-            &link_target,
-            &format!(
-                "{} {} {} {}",
-                term::fg_rgb(46, 168, 255, "▸"),
-                ui::bold(&ui::pad(label(name), 6)),
-                term::fg_rgb(156, 163, 176, &ui::fit(first_arg, arg_w)),
-                summary_tag
-            )
-        )
-    );
+    let collapsed = header("▸", arg_w);
     let open = name == "edit_file" || !bash_diffs.is_empty() || term::expanded();
     term::collapsible(
         id,
@@ -866,7 +867,20 @@ fn summarize(name: &str, outcome: &Result<String>) -> String {
         Ok(text) => text,
     };
     if name != "bash" {
-        return format!("    {branch} {}\n", ui::dim(&count(text.lines().count())));
+        // Expanded, a row shows what the tool returned (the collapsed row already gave the count).
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        if lines.is_empty() {
+            return format!("    {branch} {}\n", ui::dim("no output"));
+        }
+        let mut out = String::new();
+        for (i, line) in lines.iter().take(PREVIEW_LINES).enumerate() {
+            let lead = if i == 0 { format!("    {branch} ") } else { "      ".to_owned() };
+            out.push_str(&format!("{lead}{}\n", ui::dim(&ui::fit(&sanitize(line), width))));
+        }
+        if lines.len() > PREVIEW_LINES {
+            out.push_str(&format!("      {}\n", ui::dim(&format!("… {} more", count(lines.len() - PREVIEW_LINES)))));
+        }
+        return out;
     }
     let (body, status) = bash_status(text);
     let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();

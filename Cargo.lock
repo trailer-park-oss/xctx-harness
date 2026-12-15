@@ -624,6 +624,7 @@ dependencies = [
  "libc",
  "mermaid-rs-renderer",
  "pi-ai",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-util",

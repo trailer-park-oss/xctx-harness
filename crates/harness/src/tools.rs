@@ -133,6 +133,37 @@ pub const TOOLS: &[Tool] = &[
         run: |_, input| crate::browser::tool(input),
     },
     Tool {
+        name: "ui",
+        label: "UI",
+        description: "Create and update small live widgets pinned above the user's prompt: a todo list, a note, a progress bar. \
+                      The user sees them next to the terminal, can detach them into their own pane and can edit them; \
+                      what is on screen is shown to you at every step. Use one for any task with several steps: create a \
+                      `todo` first, mark items `doing`/`done` as you go. Actions: create (kind=todo|note|progress, title, \
+                      items, text, value; id optional), update (id, and any of title, items to replace the list, text, value), \
+                      add (id, items to append), set (id, item number from 1, status=todo|doing|done), edit (id, item, text), \
+                      delete (id, item), move (id, item, to), remove (id, or `all`), list. `items` are strings, optionally prefixed `[ ]`, `[~]` or `[x]`; `value` is 0 to 1.",
+        args: &[
+            ("action", "string"),
+            ("id", "string?"),
+            ("kind", "string?"),
+            ("title", "string?"),
+            ("items", "array"),
+            ("text", "string?"),
+            ("value", "number"),
+            ("item", "integer"),
+            ("to", "integer"),
+            ("status", "string?"),
+        ],
+        shown: "action",
+        run: |_, input| {
+            let cwd = std::env::current_dir()?;
+            let store = crate::widgets::Store::for_folder(&cwd);
+            let reply = store.apply(input, "agent")?;
+            crate::term::refresh_widgets();
+            Ok(reply)
+        },
+    },
+    Tool {
         name: "memory_search",
         label: "Memory",
         description: "Search the user's past coding sessions (Cursor, Claude, Codex, Copilot, this \
@@ -165,7 +196,11 @@ pub fn definitions() -> Vec<Value> {
             let mut properties = serde_json::Map::new();
             let mut required = Vec::new();
             for &(name, kind) in tool.args {
-                properties.insert(name.into(), json!({ "type": kind.trim_end_matches('?') }));
+                let schema = match kind.trim_end_matches('?') {
+                    "array" => json!({ "type": "array", "items": { "type": "string" } }),
+                    other => json!({ "type": other }),
+                };
+                properties.insert(name.into(), schema);
                 if kind == "string" {
                     required.push(name);
                 }
@@ -654,10 +689,14 @@ mod tests {
                 "bash",
                 "job",
                 "browser",
+                "ui",
                 "memory_search",
                 "web_search"
             ]
         );
+        let ui = defs.iter().find(|d| d["name"] == "ui").unwrap();
+        assert_eq!(ui["input_schema"]["required"], serde_json::json!(["action"]));
+        assert_eq!(ui["input_schema"]["properties"]["items"]["items"]["type"], "string");
         let memory = defs.iter().find(|d| d["name"] == "memory_search").unwrap();
         assert_eq!(
             memory["input_schema"]["properties"]["query"]["type"],
