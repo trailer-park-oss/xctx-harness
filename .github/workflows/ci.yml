@@ -1,7 +1,8 @@
-# Checks every push and pull request: formatting, Clippy (warnings are errors) and the workspace tests.
-# On Linux: hosted macOS arm64 runners are often not available ("not acquired by Runner ... after multiple
-# attempts"), and the harness needs nothing from macOS to build or test (its macOS-only clipboard code is cfg-gated).
-# xctx's CI builds it on macOS when it bundles the app.
+# Checks every push and pull request on macOS (formatting, Clippy with warnings as errors, the workspace tests),
+# then builds the release binary and uploads it as the `harness-macos-arm64` artifact.
+#
+# Hosted macOS arm64 runners are sometimes oversubscribed; a run GitHub could not give a runner to ends as
+# cancelled ("not acquired by Runner") and only needs a re-run.
 name: CI
 
 on:
@@ -19,8 +20,8 @@ env:
 
 jobs:
   ci:
-    name: fmt, clippy, tests
-    runs-on: ubuntu-latest
+    name: fmt, clippy, tests, macOS build
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -32,3 +33,15 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p harness
+      - name: Package the binary
+        run: |
+          mkdir -p dist
+          cp target/release/harness dist/harness
+          git rev-parse HEAD > dist/harness.rev
+          tar -czf harness-macos-arm64.tar.gz -C dist harness harness.rev
+      - uses: actions/upload-artifact@v7
+        with:
+          name: harness-macos-arm64
+          path: harness-macos-arm64.tar.gz
+          if-no-files-found: error
