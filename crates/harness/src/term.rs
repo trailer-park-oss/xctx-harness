@@ -17,7 +17,9 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crossterm::{
     cursor,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind},
+    event::{
+        self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    },
     terminal,
 };
 use hypo_core::ui;
@@ -369,7 +371,10 @@ fn emit_widgets(store: &Store, list: &[Widget]) {
         return;
     }
     let payload = serde_json::json!({ "dir": store.dir().to_string_lossy(), "widgets": list });
-    let seq = format!("\x1b]7772;widgets\x1f{}\x07", STANDARD.encode(payload.to_string()));
+    let seq = format!(
+        "\x1b]7772;widgets\x1f{}\x07",
+        STANDARD.encode(payload.to_string())
+    );
     let mut stdout = io::stdout().lock();
     let _ = stdout.write_all(seq.as_bytes());
     let _ = stdout.flush();
@@ -383,7 +388,9 @@ fn widget_click(term: &Term, message: &str) {
     let message = message.trim();
     if message.starts_with('{') {
         if let Ok(input) = serde_json::from_str::<serde_json::Value>(message)
-            && input["action"].as_str().is_some_and(|a| a != "list" && a != "read")
+            && input["action"]
+                .as_str()
+                .is_some_and(|a| a != "list" && a != "read")
             && let Err(error) = store.apply(&input, "user")
         {
             lock(term).flash = Some((format!("{error:#}"), Instant::now()));
@@ -396,8 +403,10 @@ fn widget_click(term: &Term, message: &str) {
     let id = widgets::slug(id);
     match action {
         "cycle" => {
-            if let (Some(n), Ok(widget)) = (parts.next().and_then(|n| n.parse::<usize>().ok()), store.get(&id))
-                && let Some(item) = n.checked_sub(1).and_then(|i| widget.items.get(i))
+            if let (Some(n), Ok(widget)) = (
+                parts.next().and_then(|n| n.parse::<usize>().ok()),
+                store.get(&id),
+            ) && let Some(item) = n.checked_sub(1).and_then(|i| widget.items.get(i))
             {
                 let _ = store.set_status(&id, n, item.status.cycle(), "user");
             }
@@ -436,7 +445,9 @@ fn click(term: &'static Term, row: usize, col: usize) {
         return;
     }
     // The live area's top is unknown (it is inline), so ask where the parked cursor is.
-    let Ok((_, cursor_row)) = cursor::position() else { return };
+    let Ok((_, cursor_row)) = cursor::position() else {
+        return;
+    };
     let action = {
         let state = lock(term);
         let top = usize::from(cursor_row).saturating_sub(state.rows_above_cursor);
@@ -445,14 +456,20 @@ fn click(term: &'static Term, row: usize, col: usize) {
             Some(match a {
                 ClickAction::Cycle(w, i) => {
                     let widget = state.widgets.get(w)?;
-                    (id(w)?, Some((i, widget.items.get(i)?.status.cycle())), false)
+                    (
+                        id(w)?,
+                        Some((i, widget.items.get(i)?.status.cycle())),
+                        false,
+                    )
                 }
                 ClickAction::Toggle(w) => (id(w)?, None, false),
                 ClickAction::Remove(w) => (id(w)?, None, true),
             })
         })
     };
-    let Some((id, cycle, remove)) = action else { return };
+    let Some((id, cycle, remove)) = action else {
+        return;
+    };
     let store = widget_store();
     if remove {
         let _ = store.remove(&id);
@@ -619,10 +636,20 @@ pub fn retry_link() -> String {
 /// block `n` to the clipboard (`OSC 52`).
 fn harness_action(term: &Term, message: &str) {
     let mut parts = message.trim().split('\x1f');
-    let (action, n) = (parts.next().unwrap_or(""), parts.next().and_then(|n| n.parse::<usize>().ok()));
+    let (action, n) = (
+        parts.next().unwrap_or(""),
+        parts.next().and_then(|n| n.parse::<usize>().ok()),
+    );
     match (action, n) {
         ("edit", Some(n)) => {
-            let Some(text) = PROMPTS.lock().unwrap_or_else(|p| p.into_inner()).get(n).cloned() else { return };
+            let Some(text) = PROMPTS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(n)
+                .cloned()
+            else {
+                return;
+            };
             let mut state = lock(term);
             state.input = text.chars().collect();
             state.cursor = state.input.len();
@@ -630,7 +657,9 @@ fn harness_action(term: &Term, message: &str) {
             state.browsing = None;
         }
         ("copy", Some(n)) => {
-            let Some(code) = crate::render::code_block(n) else { return };
+            let Some(code) = crate::render::code_block(n) else {
+                return;
+            };
             let seq = format!("\x1b]52;c;{}\x07", STANDARD.encode(code.as_bytes()));
             let mut stdout = io::stdout().lock();
             let _ = stdout.write_all(seq.as_bytes());
@@ -643,7 +672,13 @@ fn harness_action(term: &Term, message: &str) {
         }
         // Only the harness's own commands, never arbitrary text: the payload came through the terminal.
         ("run", _) => {
-            let command = message.trim().split('\x1f').nth(1).unwrap_or("").trim().to_owned();
+            let command = message
+                .trim()
+                .split('\x1f')
+                .nth(1)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
             let name = command.split_whitespace().next().unwrap_or("");
             if lock(term).commands.iter().any(|c| c.name == name) {
                 run_command(command);
@@ -651,7 +686,11 @@ fn harness_action(term: &Term, message: &str) {
             return;
         }
         ("retry", _) => {
-            let last = PROMPTS.lock().unwrap_or_else(|p| p.into_inner()).last().cloned();
+            let last = PROMPTS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .last()
+                .cloned();
             if let Some(text) = last.filter(|t| !t.starts_with('/')) {
                 run_command(text);
             }
@@ -695,7 +734,9 @@ pub fn file_link(path: &str, label: &str) -> String {
         .to_string_lossy()
         .bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' | b'~' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' | b'~' => {
+                (b as char).to_string()
+            }
             _ => format!("%{b:02X}"),
         })
         .collect();
@@ -1176,7 +1217,13 @@ fn draw(buf: &mut String, state: &mut State, cols: usize) {
         let body = ui::fit(&flat(text), line_cols.saturating_sub(16));
         line(
             buf,
-            format!("  {} {}  {}  {}", ui::accent("↳"), ui::dim("steer"), body, drop_link("unsteer", i)),
+            format!(
+                "  {} {}  {}  {}",
+                ui::accent("↳"),
+                ui::dim("steer"),
+                body,
+                drop_link("unsteer", i)
+            ),
         );
     }
     for (i, text) in state.queue.iter().enumerate() {
@@ -1424,7 +1471,10 @@ pub(crate) fn format_user_turn(text: &str, badges: &[String]) -> String {
     let edit = (in_xctx() && !text.trim().is_empty()).then(|| {
         let mut prompts = PROMPTS.lock().unwrap_or_else(|p| p.into_inner());
         prompts.push(text.to_owned());
-        harness_link(&format!("edit\x1f{}", prompts.len() - 1), "\x1b[22;38;2;120;128;148m↺ Edit")
+        harness_link(
+            &format!("edit\x1f{}", prompts.len() - 1),
+            "\x1b[22;38;2;120;128;148m↺ Edit",
+        )
     });
     for (i, raw) in text.lines().enumerate() {
         if color_on() {
@@ -1793,7 +1843,9 @@ fn read_keys(term: &'static Term, tx: mpsc::Sender<Submit>) {
 /// Removes the selected text, if any; `true` when something was selected.
 fn take_selection(state: &mut State) -> bool {
     let len = state.input.len();
-    let Some(anchor) = state.anchor.take().map(|a| a.min(len)) else { return false };
+    let Some(anchor) = state.anchor.take().map(|a| a.min(len)) else {
+        return false;
+    };
     let cursor = state.cursor.min(len);
     if anchor == cursor {
         return false;
@@ -1808,7 +1860,9 @@ fn take_selection(state: &mut State) -> bool {
 /// `__xctx_input__:{"cursor":C,"anchor":A}` places the caret and selection (char indexes, clamped);
 /// `{"cut":true}` deletes the selection (xctx has already copied it).
 fn input_message(state: &mut State, message: &str) {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(message.trim()) else { return };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(message.trim()) else {
+        return;
+    };
     let len = state.input.len();
     if v["cut"].as_bool() == Some(true) {
         take_selection(state);
@@ -1935,8 +1989,10 @@ fn handle_key(term: &Term, key: KeyEvent) -> (Option<Submit>, bool) {
     state.menu_index = 0;
     // Shift+arrows/Home/End extend the selection; any other key ends it (edits consume it first).
     let extending = key.modifiers.contains(KeyModifiers::SHIFT)
-        && (matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End)
-            || (alt && matches!(key.code, KeyCode::Char('B' | 'F'))));
+        && (matches!(
+            key.code,
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
+        ) || (alt && matches!(key.code, KeyCode::Char('B' | 'F'))));
     if extending && state.anchor.is_none() {
         state.anchor = Some(state.cursor);
     }

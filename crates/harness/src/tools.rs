@@ -695,8 +695,14 @@ mod tests {
             ]
         );
         let ui = defs.iter().find(|d| d["name"] == "ui").unwrap();
-        assert_eq!(ui["input_schema"]["required"], serde_json::json!(["action"]));
-        assert_eq!(ui["input_schema"]["properties"]["items"]["items"]["type"], "string");
+        assert_eq!(
+            ui["input_schema"]["required"],
+            serde_json::json!(["action"])
+        );
+        assert_eq!(
+            ui["input_schema"]["properties"]["items"]["items"]["type"],
+            "string"
+        );
         let memory = defs.iter().find(|d| d["name"] == "memory_search").unwrap();
         assert_eq!(
             memory["input_schema"]["properties"]["query"]["type"],

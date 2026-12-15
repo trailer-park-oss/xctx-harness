@@ -150,7 +150,11 @@ impl Agent {
             ),
         }
         if matches!(completed, Ok(false)) {
-            term::note(&format!("  {}  {}\n", ui::yellow("■ Interrupted"), term::retry_link()));
+            term::note(&format!(
+                "  {}  {}\n",
+                ui::yellow("■ Interrupted"),
+                term::retry_link()
+            ));
         }
         if completed.is_ok() {
             let secs = started.elapsed().as_secs_f64();
@@ -206,51 +210,52 @@ impl Agent {
             let system = format!(
                 "{}{}",
                 self.system,
-                widgets::context(&widgets::Store::for_folder(std::path::Path::new(&self.log.cwd())).list())
+                widgets::context(
+                    &widgets::Store::for_folder(std::path::Path::new(&self.log.cwd())).list()
+                )
             );
             let mut thinking_text = String::new();
             let mut thinking_flushed = false;
             let mut streamed_text = String::new();
             let mut markdown = Markdown::new();
             let reply =
-                self.llm
-                    .complete(
-                        &system,
-                        &self.messages,
-                        &self.tools,
-                        cancel,
-                        |event| match event {
-                            StreamDelta::Thinking(delta) => {
-                                thinking_text.push_str(delta);
-                                term::set_thinking(Some(&thinking_text));
-                                Ok(())
+                self.llm.complete(
+                    &system,
+                    &self.messages,
+                    &self.tools,
+                    cancel,
+                    |event| match event {
+                        StreamDelta::Thinking(delta) => {
+                            thinking_text.push_str(delta);
+                            term::set_thinking(Some(&thinking_text));
+                            Ok(())
+                        }
+                        StreamDelta::Text(delta) => {
+                            if !thinking_flushed && !thinking_text.is_empty() {
+                                flush_thinking(&thinking_text);
+                                thinking_flushed = true;
                             }
-                            StreamDelta::Text(delta) => {
-                                if !thinking_flushed && !thinking_text.is_empty() {
-                                    flush_thinking(&thinking_text);
-                                    thinking_flushed = true;
-                                }
-                                if streamed_text.is_empty() {
-                                    term::out("\n");
-                                }
-                                term::out(&markdown.feed(delta));
-                                streamed_text.push_str(delta);
-                                Ok(())
+                            if streamed_text.is_empty() {
+                                term::out("\n");
                             }
-                            StreamDelta::Retry => {
-                                if !streamed_text.is_empty() {
-                                    term::out(&format!("{}\n", markdown.finish()));
-                                }
-                                term::note(&format!("  {}\n", ui::yellow("↻ Retrying…")));
-                                markdown = Markdown::new();
-                                streamed_text.clear();
-                                thinking_text.clear();
-                                thinking_flushed = false;
-                                term::set_thinking(None);
-                                Ok(())
+                            term::out(&markdown.feed(delta));
+                            streamed_text.push_str(delta);
+                            Ok(())
+                        }
+                        StreamDelta::Retry => {
+                            if !streamed_text.is_empty() {
+                                term::out(&format!("{}\n", markdown.finish()));
                             }
-                        },
-                    );
+                            term::note(&format!("  {}\n", ui::yellow("↻ Retrying…")));
+                            markdown = Markdown::new();
+                            streamed_text.clear();
+                            thinking_text.clear();
+                            thinking_flushed = false;
+                            term::set_thinking(None);
+                            Ok(())
+                        }
+                    },
+                );
             if !thinking_flushed && !thinking_text.is_empty() {
                 flush_thinking(&thinking_text);
             } else {
@@ -593,7 +598,11 @@ fn emit_tool_row(
             "\n  {} {} {}\n",
             term::action_link(
                 &link_target,
-                &format!("{} {}", term::fg_rgb(46, 168, 255, chevron), ui::bold(&ui::pad(label(name), 6)))
+                &format!(
+                    "{} {}",
+                    term::fg_rgb(46, 168, 255, chevron),
+                    ui::bold(&ui::pad(label(name), 6))
+                )
             ),
             arg,
             term::action_link(&link_target, &summary_tag)
@@ -874,11 +883,21 @@ fn summarize(name: &str, outcome: &Result<String>) -> String {
         }
         let mut out = String::new();
         for (i, line) in lines.iter().take(PREVIEW_LINES).enumerate() {
-            let lead = if i == 0 { format!("    {branch} ") } else { "      ".to_owned() };
-            out.push_str(&format!("{lead}{}\n", ui::dim(&ui::fit(&sanitize(line), width))));
+            let lead = if i == 0 {
+                format!("    {branch} ")
+            } else {
+                "      ".to_owned()
+            };
+            out.push_str(&format!(
+                "{lead}{}\n",
+                ui::dim(&ui::fit(&sanitize(line), width))
+            ));
         }
         if lines.len() > PREVIEW_LINES {
-            out.push_str(&format!("      {}\n", ui::dim(&format!("… {} more", count(lines.len() - PREVIEW_LINES)))));
+            out.push_str(&format!(
+                "      {}\n",
+                ui::dim(&format!("… {} more", count(lines.len() - PREVIEW_LINES)))
+            ));
         }
         return out;
     }

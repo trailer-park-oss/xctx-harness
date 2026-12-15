@@ -168,10 +168,14 @@ pub fn run(agent: &mut Agent, registry: &mut ModelRegistry, header: String) -> R
                 let badges: Vec<String> = images
                     .iter()
                     .enumerate()
-                    .map(|(i, img)| match img.saved_copy().filter(|_| term::in_xctx()) {
-                        Some(path) => term::file_link(&path.to_string_lossy(), &img.badge(i + 1)),
-                        None => img.badge(i + 1),
-                    })
+                    .map(
+                        |(i, img)| match img.saved_copy().filter(|_| term::in_xctx()) {
+                            Some(path) => {
+                                term::file_link(&path.to_string_lossy(), &img.badge(i + 1))
+                            }
+                            None => img.badge(i + 1),
+                        },
+                    )
                     .collect();
                 term::note(&term::format_user_turn(&echo, &badges));
                 connect::capture_live_pickers(session.agent, session.registry);
@@ -215,7 +219,11 @@ fn section(title: &str, rows: &[(String, String)]) {
     for (key, about) in rows {
         // Command names are clickable in xctx: a click runs the command.
         let shown = ui::accent(&ui::pad(key, width));
-        let shown = if key.starts_with('/') { term::command_link(key, &shown) } else { shown };
+        let shown = if key.starts_with('/') {
+            term::command_link(key, &shown)
+        } else {
+            shown
+        };
         say(&format!("    {shown}  {}", ui::dim(about)));
     }
 }
@@ -349,7 +357,12 @@ fn ui_command(arg: &str) {
                 let current = n
                     .checked_sub(1)
                     .and_then(|i| widget.items.get(i))
-                    .with_context(|| format!("`{id}` has {} items; there is no item {n}", widget.items.len()))?
+                    .with_context(|| {
+                        format!(
+                            "`{id}` has {} items; there is no item {n}",
+                            widget.items.len()
+                        )
+                    })?
                     .status;
                 let widget = store.set_status(id, n, current.cycle(), "user")?;
                 widgets::digest(&[widget])

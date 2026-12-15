@@ -19,8 +19,14 @@ impl ImageAttachment {
     /// Writes the image to a temp file (named by its content, so the same image is written once) so the
     /// transcript can link to it: xctx previews it on hover and opens it on click.
     pub fn saved_copy(&self) -> Option<std::path::PathBuf> {
-        let ext = self.mime_type.rsplit('/').next().filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))?;
-        let hash = self.data.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        let ext = self
+            .mime_type
+            .rsplit('/')
+            .next()
+            .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))?;
+        let hash = self.data.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        });
         let dir = std::env::temp_dir().join("harness-images");
         let path = dir.join(format!("{hash:016x}.{ext}"));
         if !path.exists() {
@@ -230,8 +236,14 @@ mod tests {
         let path = img.saved_copy().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"not really a png");
         assert_eq!(img.saved_copy().unwrap(), path);
-        let odd = ImageAttachment { mime_type: "image/x.y z".into(), ..img };
-        assert!(odd.saved_copy().is_none(), "the extension comes from the mime type, so it must be plain");
+        let odd = ImageAttachment {
+            mime_type: "image/x.y z".into(),
+            ..img
+        };
+        assert!(
+            odd.saved_copy().is_none(),
+            "the extension comes from the mime type, so it must be plain"
+        );
     }
 
     #[test]

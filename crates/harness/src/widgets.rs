@@ -154,7 +154,11 @@ impl Widget {
 
     /// Done items over all items, for a todo's header.
     pub fn counts(&self) -> (usize, usize) {
-        let done = self.items.iter().filter(|i| i.status == Status::Done).count();
+        let done = self
+            .items
+            .iter()
+            .filter(|i| i.status == Status::Done)
+            .count();
         (done, self.items.len())
     }
 }
@@ -167,12 +171,18 @@ fn now_ms() -> u128 {
 
 /// One line of text with control characters removed, so a widget can never carry a terminal escape.
 pub fn clean_line(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_owned()
+    text.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 /// Like [`clean_line`], but keeps line breaks and tabs (note text).
 fn clean_text(text: &str) -> String {
-    text.chars().filter(|&c| c == '\n' || c == '\t' || !c.is_control()).collect()
+    text.chars()
+        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .collect()
 }
 
 /// Letters, digits and dashes only, so an id is always a safe file name.
@@ -201,7 +211,10 @@ impl Store {
         if let Some(dir) = std::env::var_os("HARNESS_WIDGETS").filter(|d| !d.is_empty()) {
             return Self { dir: dir.into() };
         }
-        let name = slug(&cwd.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()));
+        let name = slug(
+            &cwd.file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+        );
         // The path hash tells two folders with the same name apart.
         let hash = cwd
             .to_string_lossy()
@@ -210,7 +223,9 @@ impl Store {
                 (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
             });
         Self {
-            dir: data_dir().join("widgets").join(format!("{name}-{hash:08x}")),
+            dir: data_dir()
+                .join("widgets")
+                .join(format!("{name}-{hash:08x}")),
         }
     }
 
@@ -255,7 +270,9 @@ impl Store {
         fs::create_dir_all(&self.dir)?;
         widget.rev += 1;
         widget.by = by.to_owned();
-        let tmp = self.dir.join(format!(".{}.{}.tmp", widget.id, std::process::id()));
+        let tmp = self
+            .dir
+            .join(format!(".{}.{}.tmp", widget.id, std::process::id()));
         fs::write(&tmp, serde_json::to_vec_pretty(widget)?)?;
         fs::rename(&tmp, self.file(&widget.id))?;
         Ok(())
@@ -326,9 +343,13 @@ impl Store {
                     .or_else(|| Some(slug(&title)).filter(|s| !s.is_empty()))
                     .context("`create` needs a `title` or an `id`")?;
                 ensure!(self.get(&id).is_err(), "widget `{id}` exists; use `update`");
-                ensure!(self.list().len() < MAX_WIDGETS, "at most {MAX_WIDGETS} widgets; remove one first");
+                ensure!(
+                    self.list().len() < MAX_WIDGETS,
+                    "at most {MAX_WIDGETS} widgets; remove one first"
+                );
                 let title = clean_line(&title);
-                let mut widget = Widget::new(&id, kind, if title.is_empty() { &id } else { &title });
+                let mut widget =
+                    Widget::new(&id, kind, if title.is_empty() { &id } else { &title });
                 fill(&mut widget, input, items)?;
                 self.put(&mut widget, by)?;
                 Ok(format!("created `{id}`\n{}", digest(&[widget])))
@@ -339,7 +360,10 @@ impl Store {
                 let count = widget.items.len();
                 // `item` is 1-based, as the agent and the user count.
                 let index = |key: &str| -> Result<usize> {
-                    let n = input[key].as_u64().with_context(|| format!("`{action}` needs `{key}` (from 1)"))? as usize;
+                    let n = input[key]
+                        .as_u64()
+                        .with_context(|| format!("`{action}` needs `{key}` (from 1)"))?
+                        as usize;
                     n.checked_sub(1)
                         .filter(|&i| i < count)
                         .with_context(|| format!("`{id}` has {count} items; there is no item {n}"))
@@ -347,19 +371,29 @@ impl Store {
                 match action {
                     "add" => {
                         let items = items.context("`add` needs `items`")?;
-                        ensure!(count + items.len() <= MAX_ITEMS, "at most {MAX_ITEMS} items");
+                        ensure!(
+                            count + items.len() <= MAX_ITEMS,
+                            "at most {MAX_ITEMS} items"
+                        );
                         widget.items.extend(items);
                     }
                     "set" => {
                         let i = index("item")?;
-                        widget.items[i].status = Status::parse(input["status"].as_str().context("`set` needs `status`")?)?;
-                        if let Some(text) = text_of("text").map(|t| clean_line(&t)).filter(|t| !t.is_empty()) {
+                        widget.items[i].status = Status::parse(
+                            input["status"].as_str().context("`set` needs `status`")?,
+                        )?;
+                        if let Some(text) = text_of("text")
+                            .map(|t| clean_line(&t))
+                            .filter(|t| !t.is_empty())
+                        {
                             widget.items[i].text = text;
                         }
                     }
                     "edit" => {
                         let i = index("item")?;
-                        let text = text_of("text").filter(|t| !clean_line(t).is_empty()).context("`edit` needs `text`")?;
+                        let text = text_of("text")
+                            .filter(|t| !clean_line(t).is_empty())
+                            .context("`edit` needs `text`")?;
                         widget.items[i].text = clean_line(&text);
                     }
                     "delete" => {
@@ -386,14 +420,20 @@ impl Store {
                 self.remove(&id)?;
                 Ok(format!("removed `{id}`"))
             }
-            other => bail!("unknown action `{other}`; expected create, update, add, set, edit, delete, move, remove or list"),
+            other => bail!(
+                "unknown action `{other}`; expected create, update, add, set, edit, delete, move, remove or list"
+            ),
         }
     }
 }
 
 /// Applies the fields a `create` or `update` call carries.
 fn fill(widget: &mut Widget, input: &serde_json::Value, items: Option<Vec<Item>>) -> Result<()> {
-    if let Some(title) = input["title"].as_str().map(clean_line).filter(|t| !t.is_empty()) {
+    if let Some(title) = input["title"]
+        .as_str()
+        .map(clean_line)
+        .filter(|t| !t.is_empty())
+    {
         widget.title = title;
     }
     if let Some(items) = items {
@@ -415,11 +455,19 @@ pub fn digest(widgets: &[Widget]) -> String {
     let mut out = String::new();
     for w in widgets {
         out.push_str(&format!("## {} (id `{}`, {:?}", w.title, w.id, w.kind).to_lowercase());
-        out.push_str(&format!(", last changed by {})\n", if w.by.is_empty() { "?" } else { &w.by }));
+        out.push_str(&format!(
+            ", last changed by {})\n",
+            if w.by.is_empty() { "?" } else { &w.by }
+        ));
         match w.kind {
             Kind::Todo => {
                 for (i, item) in w.items.iter().enumerate() {
-                    out.push_str(&format!("{}. {} {}\n", i + 1, item.status.mark(), item.text));
+                    out.push_str(&format!(
+                        "{}. {} {}\n",
+                        i + 1,
+                        item.status.mark(),
+                        item.text
+                    ));
                 }
             }
             Kind::Note => {
@@ -503,7 +551,11 @@ pub fn render_rows(
             continue;
         }
         let inner = width.saturating_sub(4);
-        let body = |text: String, hit| Row { text, hit, close_col: None };
+        let body = |text: String, hit| Row {
+            text,
+            hit,
+            close_col: None,
+        };
         match w.kind {
             Kind::Todo => {
                 for (ii, item) in w.items.iter().enumerate() {
@@ -513,7 +565,11 @@ pub fn render_rows(
                         Status::Doing => (ui::yellow("◐"), ui::bold(&text)),
                         Status::Todo => (ui::dim("○"), text),
                     };
-                    let cursor = if selected == Some((wi, ii)) { ui::accent("❯") } else { " ".into() };
+                    let cursor = if selected == Some((wi, ii)) {
+                        ui::accent("❯")
+                    } else {
+                        " ".into()
+                    };
                     rows.push(body(format!("{cursor} {mark} {shown}"), Hit::Item(wi, ii)));
                 }
             }
@@ -561,8 +617,11 @@ mod tests {
         let w = s.get("ship-it").unwrap();
         assert_eq!(w.items.len(), 3);
         assert_eq!(w.items[1].status, Status::Doing);
-        s.apply(&json!({"action":"set","id":"ship-it","item":1,"status":"done"}), "agent")
-            .unwrap();
+        s.apply(
+            &json!({"action":"set","id":"ship-it","item":1,"status":"done"}),
+            "agent",
+        )
+        .unwrap();
         assert_eq!(s.get("ship-it").unwrap().counts(), (2, 3));
         let text = s.apply(&json!({"action":"list"}), "agent").unwrap();
         assert!(text.contains("1. [x] write code"), "{text}");
@@ -572,7 +631,11 @@ mod tests {
     #[test]
     fn user_edit_is_seen_by_the_agent() {
         let s = store();
-        s.apply(&json!({"action":"create","id":"t","items":["a","b"]}), "agent").unwrap();
+        s.apply(
+            &json!({"action":"create","id":"t","items":["a","b"]}),
+            "agent",
+        )
+        .unwrap();
         s.set_status("t", 2, Status::Done, "user").unwrap();
         let w = s.get("t").unwrap();
         assert_eq!(w.by, "user");
@@ -582,12 +645,27 @@ mod tests {
     #[test]
     fn errors_name_the_fix() {
         let s = store();
-        assert!(s.apply(&json!({"action":"update","id":"nope"}), "agent").is_err());
-        s.apply(&json!({"action":"create","id":"t","items":["a"]}), "agent").unwrap();
-        let e = s.apply(&json!({"action":"set","id":"t","item":9,"status":"done"}), "agent").unwrap_err();
+        assert!(
+            s.apply(&json!({"action":"update","id":"nope"}), "agent")
+                .is_err()
+        );
+        s.apply(&json!({"action":"create","id":"t","items":["a"]}), "agent")
+            .unwrap();
+        let e = s
+            .apply(
+                &json!({"action":"set","id":"t","item":9,"status":"done"}),
+                "agent",
+            )
+            .unwrap_err();
         assert!(e.to_string().contains("1 items"), "{e}");
-        assert!(s.apply(&json!({"action":"create","id":"t"}), "agent").is_err());
-        assert!(s.apply(&json!({"action":"create","kind":"bogus","id":"x"}), "agent").is_err());
+        assert!(
+            s.apply(&json!({"action":"create","id":"t"}), "agent")
+                .is_err()
+        );
+        assert!(
+            s.apply(&json!({"action":"create","kind":"bogus","id":"x"}), "agent")
+                .is_err()
+        );
     }
 
     #[test]
@@ -599,9 +677,14 @@ mod tests {
     #[test]
     fn progress_and_remove() {
         let s = store();
-        s.apply(&json!({"action":"create","kind":"progress","id":"p","value":2.0,"text":"build"}), "agent").unwrap();
+        s.apply(
+            &json!({"action":"create","kind":"progress","id":"p","value":2.0,"text":"build"}),
+            "agent",
+        )
+        .unwrap();
         assert_eq!(s.get("p").unwrap().value, 1.0);
-        s.apply(&json!({"action":"remove","id":"all"}), "agent").unwrap();
+        s.apply(&json!({"action":"remove","id":"all"}), "agent")
+            .unwrap();
         assert!(s.list().is_empty());
     }
 
@@ -617,12 +700,23 @@ mod tests {
     #[test]
     fn rows_map_back_to_widgets_and_collapse() {
         let s = store();
-        s.apply(&json!({"action":"create","id":"t","items":["a","b"]}), "agent").unwrap();
+        s.apply(
+            &json!({"action":"create","id":"t","items":["a","b"]}),
+            "agent",
+        )
+        .unwrap();
         let w = s.list();
         let rows = render_rows(&w, 40, None, &Default::default());
-        assert_eq!(rows.iter().map(|r| r.hit).collect::<Vec<_>>(), [Hit::Title(0), Hit::Item(0, 0), Hit::Item(0, 1)]);
+        assert_eq!(
+            rows.iter().map(|r| r.hit).collect::<Vec<_>>(),
+            [Hit::Title(0), Hit::Item(0, 0), Hit::Item(0, 1)]
+        );
         let close = rows[0].close_col.unwrap();
-        assert!(close < 40 && strip(&rows[0].text).chars().nth(close) == Some('✕'), "{close} {:?}", strip(&rows[0].text));
+        assert!(
+            close < 40 && strip(&rows[0].text).chars().nth(close) == Some('✕'),
+            "{close} {:?}",
+            strip(&rows[0].text)
+        );
         let shut = render_rows(&w, 40, None, &["t".to_owned()].into());
         assert_eq!(shut.len(), 1);
     }
@@ -630,25 +724,58 @@ mod tests {
     #[test]
     fn edit_delete_and_move_items() {
         let s = store();
-        s.apply(&json!({"action":"create","id":"t","items":["a","b","[x] c"]}), "agent").unwrap();
-        s.apply(&json!({"action":"edit","id":"t","item":1,"text":" A "}), "user").unwrap();
-        s.apply(&json!({"action":"move","id":"t","item":3,"to":1}), "user").unwrap();
-        let texts = |s: &Store| s.get("t").unwrap().items.iter().map(|i| i.text.clone()).collect::<Vec<_>>();
+        s.apply(
+            &json!({"action":"create","id":"t","items":["a","b","[x] c"]}),
+            "agent",
+        )
+        .unwrap();
+        s.apply(
+            &json!({"action":"edit","id":"t","item":1,"text":" A "}),
+            "user",
+        )
+        .unwrap();
+        s.apply(&json!({"action":"move","id":"t","item":3,"to":1}), "user")
+            .unwrap();
+        let texts = |s: &Store| {
+            s.get("t")
+                .unwrap()
+                .items
+                .iter()
+                .map(|i| i.text.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(texts(&s), ["c", "A", "b"]);
         assert_eq!(s.get("t").unwrap().items[0].status, Status::Done);
-        s.apply(&json!({"action":"delete","id":"t","item":2}), "user").unwrap();
+        s.apply(&json!({"action":"delete","id":"t","item":2}), "user")
+            .unwrap();
         assert_eq!(texts(&s), ["c", "b"]);
-        assert!(s.apply(&json!({"action":"move","id":"t","item":1,"to":5}), "user").is_err());
-        assert!(s.apply(&json!({"action":"edit","id":"t","item":1,"text":"  "}), "user").is_err());
+        assert!(
+            s.apply(&json!({"action":"move","id":"t","item":1,"to":5}), "user")
+                .is_err()
+        );
+        assert!(
+            s.apply(
+                &json!({"action":"edit","id":"t","item":1,"text":"  "}),
+                "user"
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn control_characters_never_reach_a_widget() {
         let s = store();
         s.apply(&json!({"action":"create","id":"t","title":"T\u{1b}]0;x\u{7}","items":["a\u{1b}[201~b"],}), "user").unwrap();
-        s.apply(&json!({"action":"edit","id":"t","item":1,"text":"c\u{1b}[2Jd"}), "user").unwrap();
+        s.apply(
+            &json!({"action":"edit","id":"t","item":1,"text":"c\u{1b}[2Jd"}),
+            "user",
+        )
+        .unwrap();
         let w = s.get("t").unwrap();
-        assert!(!w.title.contains('\u{1b}') && !w.items[0].text.contains('\u{1b}'), "{w:?}");
+        assert!(
+            !w.title.contains('\u{1b}') && !w.items[0].text.contains('\u{1b}'),
+            "{w:?}"
+        );
         assert_eq!(w.items[0].text, "c[2Jd");
     }
 

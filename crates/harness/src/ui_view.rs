@@ -5,17 +5,17 @@
 
 use crate::widgets::{self, Hit, Kind, Status, Store};
 use anyhow::{Context, Result, bail};
-use hypo_core::ui;
 use crossterm::{
     cursor,
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-        MouseButton, MouseEventKind,
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseButton, MouseEventKind,
     },
     execute, queue,
     style::Print,
     terminal::{self, ClearType},
 };
+use hypo_core::ui;
 use serde_json::json;
 use std::{
     collections::HashSet,
@@ -31,10 +31,23 @@ harness ui add <id> <text...>\n       harness ui create <kind> <title> [items...
 #[derive(Debug, PartialEq, Eq)]
 enum Cmd {
     Watch,
-    List { json: bool },
-    Set { id: String, n: usize, status: Status },
-    Add { id: String, text: String },
-    Create { kind: String, title: String, items: Vec<String> },
+    List {
+        json: bool,
+    },
+    Set {
+        id: String,
+        n: usize,
+        status: Status,
+    },
+    Add {
+        id: String,
+        text: String,
+    },
+    Create {
+        kind: String,
+        title: String,
+        items: Vec<String>,
+    },
     Rm(String),
 }
 
@@ -63,14 +76,23 @@ fn parse(args: &[String]) -> Result<(Cmd, Flags)> {
         None | Some("watch") => Cmd::Watch,
         Some("list") => Cmd::List { json: flags.json },
         Some("set") => {
-            let (Some(id), Some(n), Some(status)) = (words.next(), words.next(), words.next()) else {
+            let (Some(id), Some(n), Some(status)) = (words.next(), words.next(), words.next())
+            else {
                 bail!("usage: harness ui set <id> <n> <todo|doing|done>");
             };
-            let n = n.parse().with_context(|| format!("`{n}` is not an item number (1-based)"))?;
-            Cmd::Set { id, n, status: Status::parse(&status)? }
+            let n = n
+                .parse()
+                .with_context(|| format!("`{n}` is not an item number (1-based)"))?;
+            Cmd::Set {
+                id,
+                n,
+                status: Status::parse(&status)?,
+            }
         }
         Some("add") => {
-            let id = words.next().context("usage: harness ui add <id> <text...>")?;
+            let id = words
+                .next()
+                .context("usage: harness ui add <id> <text...>")?;
             let text = words.collect::<Vec<_>>().join(" ");
             if text.is_empty() {
                 bail!("usage: harness ui add <id> <text...>");
@@ -81,7 +103,11 @@ fn parse(args: &[String]) -> Result<(Cmd, Flags)> {
             let (Some(kind), Some(title)) = (words.next(), words.next()) else {
                 bail!("usage: harness ui create <kind> <title> [items...]");
             };
-            Cmd::Create { kind, title, items: words.collect() }
+            Cmd::Create {
+                kind,
+                title,
+                items: words.collect(),
+            }
         }
         Some("rm" | "remove") => Cmd::Rm(words.next().context("usage: harness ui rm <id|all>")?),
         Some(other) => bail!("unknown command `{other}`\n{USAGE}"),
@@ -111,10 +137,13 @@ fn run(args: &[String]) -> Result<()> {
         Cmd::List { json: true } => serde_json::to_string_pretty(&store.list())?,
         Cmd::List { json: false } => widgets::digest(&store.list()),
         Cmd::Set { id, n, status } => widgets::digest(&[store.set_status(&id, n, status, "user")?]),
-        Cmd::Add { id, text } => store.apply(&json!({"action": "add", "id": id, "items": [text]}), "user")?,
-        Cmd::Create { kind, title, items } => {
-            store.apply(&json!({"action": "create", "kind": kind, "title": title, "items": items}), "user")?
+        Cmd::Add { id, text } => {
+            store.apply(&json!({"action": "add", "id": id, "items": [text]}), "user")?
         }
+        Cmd::Create { kind, title, items } => store.apply(
+            &json!({"action": "create", "kind": kind, "title": title, "items": items}),
+            "user",
+        )?,
         Cmd::Rm(id) => {
             let done = store.apply(&json!({"action": "remove", "id": id}), "user")?;
             format!("{done}\n{}", widgets::digest(&store.list()))
@@ -145,7 +174,9 @@ fn focus_widget(
 ) -> Option<usize> {
     let todo = |w: &&widgets::Widget| w.kind == Kind::Todo;
     spots.get(sel).map(|s| s.0).or_else(|| {
-        let open = widgets.iter().position(|w| todo(&w) && !collapsed.contains(&w.id));
+        let open = widgets
+            .iter()
+            .position(|w| todo(&w) && !collapsed.contains(&w.id));
         open.or_else(|| widgets.iter().position(|w| todo(&w)))
     })
 }
@@ -241,7 +272,10 @@ enum Typed {
 impl Input {
     fn new(text: &str) -> Self {
         let chars: Vec<char> = text.chars().collect();
-        Self { cur: chars.len(), chars }
+        Self {
+            cur: chars.len(),
+            chars,
+        }
     }
 
     fn text(&self) -> String {
@@ -287,7 +321,10 @@ impl Input {
         let end = (start + width).min(self.chars.len());
         let before: String = self.chars[start..self.cur].iter().collect();
         let at = self.chars.get(self.cur).copied().unwrap_or(' ');
-        let after: String = self.chars.get(self.cur + 1..end.max(self.cur + 1)).map_or_else(String::new, |s| s.iter().collect());
+        let after: String = self
+            .chars
+            .get(self.cur + 1..end.max(self.cur + 1))
+            .map_or_else(String::new, |s| s.iter().collect());
         format!("{before}\x1b[7m{at}\x1b[27m{after}")
     }
 }
@@ -298,22 +335,38 @@ enum Mode {
     #[default]
     Normal,
     /// Typing new items for widget `id`, in a field under its last item.
-    Add { id: String, input: Input },
+    Add {
+        id: String,
+        input: Input,
+    },
     /// Rewriting item `item` (0-based) of `id` in place.
-    Edit { id: String, item: usize, input: Input },
-    Rename { id: String, input: Input },
+    Edit {
+        id: String,
+        item: usize,
+        input: Input,
+    },
+    Rename {
+        id: String,
+        input: Input,
+    },
     /// Typing the title of a new todo list.
-    New { input: Input },
+    New {
+        input: Input,
+    },
     /// `x` was pressed: waiting for y/n before removing `id`.
-    Confirm { id: String, title: String },
+    Confirm {
+        id: String,
+        title: String,
+    },
 }
 
 impl Mode {
     fn input(&mut self) -> Option<&mut Input> {
         match self {
-            Self::Add { input, .. } | Self::Edit { input, .. } | Self::Rename { input, .. } | Self::New { input } => {
-                Some(input)
-            }
+            Self::Add { input, .. }
+            | Self::Edit { input, .. }
+            | Self::Rename { input, .. }
+            | Self::New { input } => Some(input),
             Self::Normal | Self::Confirm { .. } => None,
         }
     }
@@ -350,8 +403,15 @@ fn board(
     width: usize,
 ) -> Vec<widgets::Row> {
     if widgets.is_empty() {
-        let plain = |text: &str| widgets::Row { text: text.into(), hit: Hit::None, close_col: None };
-        vec![plain(""), plain("  no widgets yet — press n for a new todo list, or ask the agent")]
+        let plain = |text: &str| widgets::Row {
+            text: text.into(),
+            hit: Hit::None,
+            close_col: None,
+        };
+        vec![
+            plain(""),
+            plain("  no widgets yet — press n for a new todo list, or ask the agent"),
+        ]
     } else {
         widgets::render_rows(widgets, width, selected, collapsed)
     }
@@ -376,24 +436,50 @@ fn lines(
     drag: Option<Drag>,
 ) -> Vec<Line> {
     // While dragging, the markers stand in for the cursor.
-    let rows = board(widgets, if drag.is_some() { None } else { selected }, collapsed, width);
+    let rows = board(
+        widgets,
+        if drag.is_some() { None } else { selected },
+        collapsed,
+        width,
+    );
     let index = |id: &str| widgets.iter().position(|w| w.id == id);
     let field = width.max(20).saturating_sub(7);
     let mut out = Vec::with_capacity(rows.len() + widgets.len());
     for (i, row) in rows.iter().enumerate() {
-        let mut line = Line { text: row.text.clone(), spot: Spot::Hit(row.hit), close_col: row.close_col, input: false };
+        let mut line = Line {
+            text: row.text.clone(),
+            spot: Spot::Hit(row.hit),
+            close_col: row.close_col,
+            input: false,
+        };
         match (mode, row.hit) {
-            (Mode::Edit { id, item, input }, Hit::Item(wi, ii)) if index(id) == Some(wi) && *item == ii => {
-                line.text = format!("{} {} {}", ui::accent("❯"), ui::yellow("✎"), input.show(field));
+            (Mode::Edit { id, item, input }, Hit::Item(wi, ii))
+                if index(id) == Some(wi) && *item == ii =>
+            {
+                line.text = format!(
+                    "{} {} {}",
+                    ui::accent("❯"),
+                    ui::yellow("✎"),
+                    input.show(field)
+                );
                 line.input = true;
             }
             (Mode::Rename { id, input }, Hit::Title(wi)) if index(id) == Some(wi) => {
-                line.text = format!("{} {} {}", ui::accent("▍"), ui::yellow("✎"), input.show(field));
+                line.text = format!(
+                    "{} {} {}",
+                    ui::accent("▍"),
+                    ui::yellow("✎"),
+                    input.show(field)
+                );
                 line.close_col = None;
                 line.input = true;
             }
             (Mode::Confirm { id, .. }, Hit::Title(wi)) if index(id) == Some(wi) => {
-                line.text = format!("{} {}", ui::red("▍"), line.text.split_once(' ').map_or("", |(_, rest)| rest));
+                line.text = format!(
+                    "{} {}",
+                    ui::red("▍"),
+                    line.text.split_once(' ').map_or("", |(_, rest)| rest)
+                );
             }
             _ => {}
         }
@@ -422,13 +508,28 @@ fn lines(
                 }
                 _ => (format!("  {}", ui::dim("+ add item")), false),
             };
-            out.push(Line { text, spot: Spot::Add(wi), close_col: None, input });
+            out.push(Line {
+                text,
+                spot: Spot::Add(wi),
+                close_col: None,
+                input,
+            });
         }
     }
     if let Mode::New { input } = mode {
-        out.push(Line { text: String::new(), spot: Spot::Hit(Hit::None), close_col: None, input: false });
         out.push(Line {
-            text: format!("{} {} {}", ui::accent("▍"), ui::bold("new list:"), input.show(field.saturating_sub(10))),
+            text: String::new(),
+            spot: Spot::Hit(Hit::None),
+            close_col: None,
+            input: false,
+        });
+        out.push(Line {
+            text: format!(
+                "{} {} {}",
+                ui::accent("▍"),
+                ui::bold("new list:"),
+                input.show(field.saturating_sub(10))
+            ),
             spot: Spot::Hit(Hit::None),
             close_col: None,
             input: true,
@@ -453,11 +554,17 @@ enum Click {
 
 /// The line under screen row `row`, if it is inside the `body` rows shown.
 fn line_at(lines: &[Line], scroll: usize, body: usize, row: usize) -> Option<&Line> {
-    if row >= body { None } else { lines.get(scroll + row) }
+    if row >= body {
+        None
+    } else {
+        lines.get(scroll + row)
+    }
 }
 
 fn click(lines: &[Line], scroll: usize, body: usize, col: usize, row: usize) -> Click {
-    let Some(l) = line_at(lines, scroll, body, row) else { return Click::None };
+    let Some(l) = line_at(lines, scroll, body, row) else {
+        return Click::None;
+    };
     match l.spot {
         Spot::Add(wi) => Click::Add(wi),
         Spot::Hit(Hit::None) => Click::None,
@@ -478,7 +585,14 @@ fn hover(lines: &[Line], scroll: usize, body: usize, row: usize) -> Option<(usiz
 
 /// Where an item of widget `wi` (with `len` items) dragged to screen row `row` would land: the item
 /// under the pointer, the top over the title, the bottom over the add row. Other widgets: nowhere.
-fn drop_index(lines: &[Line], scroll: usize, body: usize, row: usize, wi: usize, len: usize) -> Option<usize> {
+fn drop_index(
+    lines: &[Line],
+    scroll: usize,
+    body: usize,
+    row: usize,
+    wi: usize,
+    len: usize,
+) -> Option<usize> {
     match line_at(lines, scroll, body, row)?.spot {
         Spot::Hit(Hit::Item(w, ii)) if w == wi => Some(ii),
         Spot::Hit(Hit::Title(w)) if w == wi && len > 0 => Some(0),
@@ -509,8 +623,17 @@ impl Screen {
     fn enter() -> Result<Self> {
         terminal::enable_raw_mode()?;
         // Built before the guard exists, so undo by hand if the escape codes cannot be written.
-        if let Err(e) = execute!(stdout(), terminal::EnterAlternateScreen, EnableMouseCapture, cursor::Hide) {
-            let _ = execute!(stdout(), DisableMouseCapture, terminal::LeaveAlternateScreen);
+        if let Err(e) = execute!(
+            stdout(),
+            terminal::EnterAlternateScreen,
+            EnableMouseCapture,
+            cursor::Hide
+        ) {
+            let _ = execute!(
+                stdout(),
+                DisableMouseCapture,
+                terminal::LeaveAlternateScreen
+            );
             let _ = terminal::disable_raw_mode();
             return Err(e.into());
         }
@@ -520,7 +643,12 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = execute!(stdout(), DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
+        let _ = execute!(
+            stdout(),
+            DisableMouseCapture,
+            cursor::Show,
+            terminal::LeaveAlternateScreen
+        );
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -545,10 +673,22 @@ fn hints(mode: &Mode, drag: Option<Drag>) -> String {
 }
 
 /// The frame as lines: `lines` from `scroll`, padded to the body, then the two footer lines.
-fn frame(lines: &[Line], scroll: usize, width: usize, height: usize, hint: &str, info: &str) -> Vec<String> {
+fn frame(
+    lines: &[Line],
+    scroll: usize,
+    width: usize,
+    height: usize,
+    hint: &str,
+    info: &str,
+) -> Vec<String> {
     let body = body_height(height);
     let start = clamp_scroll(scroll, lines.len(), body);
-    let mut out: Vec<String> = lines.iter().skip(start).take(body).map(|l| l.text.clone()).collect();
+    let mut out: Vec<String> = lines
+        .iter()
+        .skip(start)
+        .take(body)
+        .map(|l| l.text.clone())
+        .collect();
     out.resize(body, String::new());
     out.push(format!("\x1b[2m{}\x1b[0m", hint_fit(hint, width)));
     out.push(format!("\x1b[2m{}\x1b[0m", hint_fit(info, width)));
@@ -606,7 +746,10 @@ impl State {
             Mode::Add { id, input } => match input.text() {
                 text if text.is_empty() => Mode::Normal,
                 text if self.apply(store, json!({"action": "add", "id": id, "items": [text]})) => {
-                    Mode::Add { id, input: Input::default() }
+                    Mode::Add {
+                        id,
+                        input: Input::default(),
+                    }
                 }
                 _ => Mode::Add { id, input },
             },
@@ -615,21 +758,34 @@ impl State {
                     self.note = Some("an item needs text (d deletes it)".into());
                     Mode::Edit { id, item, input }
                 }
-                text if self.apply(store, json!({"action": "edit", "id": id, "item": item + 1, "text": text})) => {
+                text if self.apply(
+                    store,
+                    json!({"action": "edit", "id": id, "item": item + 1, "text": text}),
+                ) =>
+                {
                     Mode::Normal
                 }
                 _ => Mode::Edit { id, item, input },
             },
             Mode::Rename { id, input } => match input.text() {
                 text if text.is_empty() => Mode::Rename { id, input },
-                text if self.apply(store, json!({"action": "update", "id": id, "title": text})) => Mode::Normal,
+                text if self.apply(store, json!({"action": "update", "id": id, "title": text})) => {
+                    Mode::Normal
+                }
                 _ => Mode::Rename { id, input },
             },
             Mode::New { input } => match input.text() {
                 text if text.is_empty() => Mode::New { input },
-                text if self.apply(store, json!({"action": "create", "kind": "todo", "title": text})) => {
+                text if self.apply(
+                    store,
+                    json!({"action": "create", "kind": "todo", "title": text}),
+                ) =>
+                {
                     // Straight on to its first item.
-                    Mode::Add { id: widgets::slug(&text), input: Input::default() }
+                    Mode::Add {
+                        id: widgets::slug(&text),
+                        input: Input::default(),
+                    }
                 }
                 _ => Mode::New { input },
             },
@@ -640,7 +796,10 @@ impl State {
     /// Opens the add field under widget `wi`.
     fn open_add(&mut self, widgets: &[widgets::Widget], wi: usize) {
         self.collapsed.remove(&widgets[wi].id);
-        self.mode = Mode::Add { id: widgets[wi].id.clone(), input: Input::default() };
+        self.mode = Mode::Add {
+            id: widgets[wi].id.clone(),
+            input: Input::default(),
+        };
     }
 
     fn cycle(&mut self, store: &Store, widgets: &[widgets::Widget], wi: usize, ii: usize) {
@@ -651,11 +810,19 @@ impl State {
     }
 
     /// Handles a key; true to quit.
-    fn on_key(&mut self, store: &Store, widgets: &[widgets::Widget], spots: &[(usize, usize)], k: KeyEvent) -> bool {
+    fn on_key(
+        &mut self,
+        store: &Store,
+        widgets: &[widgets::Widget],
+        spots: &[(usize, usize)],
+        k: KeyEvent,
+    ) -> bool {
         if let Mode::Confirm { id, .. } = &self.mode {
             let id = id.clone();
             self.mode = Mode::Normal;
-            if matches!(k.code, KeyCode::Char('y' | 'Y')) && self.apply(store, json!({"action": "remove", "id": id})) {
+            if matches!(k.code, KeyCode::Char('y' | 'Y'))
+                && self.apply(store, json!({"action": "remove", "id": id}))
+            {
                 self.note = Some(format!("removed `{id}`"));
             }
             return false;
@@ -686,7 +853,10 @@ impl State {
             Act::Remove => {
                 if let Some(wi) = focus(self.sel) {
                     let w = &widgets[wi];
-                    self.mode = Mode::Confirm { id: w.id.clone(), title: w.title.clone() };
+                    self.mode = Mode::Confirm {
+                        id: w.id.clone(),
+                        title: w.title.clone(),
+                    };
                 }
             }
             Act::Add => match focus(self.sel) {
@@ -696,33 +866,53 @@ impl State {
             Act::Edit => {
                 let (wi, ii) = spots[self.sel];
                 let w = &widgets[wi];
-                self.mode = Mode::Edit { id: w.id.clone(), item: ii, input: Input::new(&w.items[ii].text) };
+                self.mode = Mode::Edit {
+                    id: w.id.clone(),
+                    item: ii,
+                    input: Input::new(&w.items[ii].text),
+                };
             }
             Act::Rename => {
                 if let Some(wi) = focus(self.sel) {
                     let w = &widgets[wi];
-                    self.mode = Mode::Rename { id: w.id.clone(), input: Input::new(&w.title) };
+                    self.mode = Mode::Rename {
+                        id: w.id.clone(),
+                        input: Input::new(&w.title),
+                    };
                 }
             }
             Act::Delete => {
                 let (wi, ii) = spots[self.sel];
-                self.apply(store, json!({"action": "delete", "id": widgets[wi].id, "item": ii + 1}));
+                self.apply(
+                    store,
+                    json!({"action": "delete", "id": widgets[wi].id, "item": ii + 1}),
+                );
             }
             Act::MoveUp | Act::MoveDown => {
                 if let Some((wi, from, to, next)) = step(spots, self.sel, k_is_down(k)) {
                     let id = &widgets[wi].id;
-                    if self.apply(store, json!({"action": "move", "id": id, "item": from + 1, "to": to + 1})) {
+                    if self.apply(
+                        store,
+                        json!({"action": "move", "id": id, "item": from + 1, "to": to + 1}),
+                    ) {
                         self.sel = next;
                     }
                 }
             }
-            Act::New => self.mode = Mode::New { input: Input::default() },
+            Act::New => {
+                self.mode = Mode::New {
+                    input: Input::default(),
+                }
+            }
             Act::ClearDone => {
                 if let Some(wi) = focus(self.sel) {
                     let w = &widgets[wi];
                     match without_done(&w.items) {
                         Some(items) => {
-                            self.apply(store, json!({"action": "update", "id": w.id, "items": items}));
+                            self.apply(
+                                store,
+                                json!({"action": "update", "id": w.id, "items": items}),
+                            );
                         }
                         None => self.note = Some(format!("nothing done in “{}”", w.title)),
                     }
@@ -760,13 +950,20 @@ impl State {
                     Click::None => {}
                     Click::Press(wi, ii) if !on_field => {
                         select(self, (wi, ii));
-                        self.drag = Some(Drag { wi, from: ii, over: Some(ii) });
+                        self.drag = Some(Drag {
+                            wi,
+                            from: ii,
+                            over: Some(ii),
+                        });
                     }
                     Click::Press(..) => {}
                     Click::Toggle(wi) => toggle(&mut self.collapsed, &widgets[wi].id),
                     Click::Remove(wi) => {
                         let w = &widgets[wi];
-                        self.mode = Mode::Confirm { id: w.id.clone(), title: w.title.clone() };
+                        self.mode = Mode::Confirm {
+                            id: w.id.clone(),
+                            title: w.title.clone(),
+                        };
                     }
                     Click::Add(wi) if !on_field => self.open_add(widgets, wi),
                     Click::Add(_) => {}
@@ -775,18 +972,29 @@ impl State {
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let Some(d) = self.drag else { return false };
-                let over = drop_index(lines, self.scroll, body, row, d.wi, widgets[d.wi].items.len());
+                let over = drop_index(
+                    lines,
+                    self.scroll,
+                    body,
+                    row,
+                    d.wi,
+                    widgets[d.wi].items.len(),
+                );
                 self.drag = Some(Drag { over, ..d });
                 over != d.over
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                let Some(d) = self.drag.take() else { return false };
+                let Some(d) = self.drag.take() else {
+                    return false;
+                };
                 if hover(lines, self.scroll, body, row) == Some((d.wi, d.from)) {
                     // A click: cycle, or on a second click edit (undoing the first click's cycle).
                     let now = Instant::now();
                     let item = &widgets[d.wi].items[d.from];
                     match self.last_click.take() {
-                        Some((at, spot, before)) if spot == (d.wi, d.from) && now - at < DOUBLE_CLICK => {
+                        Some((at, spot, before))
+                            if spot == (d.wi, d.from) && now - at < DOUBLE_CLICK =>
+                        {
                             let _ = store.set_status(&widgets[d.wi].id, d.from + 1, before, "user");
                             self.mode = Mode::Edit {
                                 id: widgets[d.wi].id.clone(),
@@ -799,11 +1007,21 @@ impl State {
                             self.cycle(store, widgets, d.wi, d.from);
                         }
                     }
-                } else if let Some(to) = drop_index(lines, self.scroll, body, row, d.wi, widgets[d.wi].items.len())
-                    .filter(|&to| to != d.from)
+                } else if let Some(to) = drop_index(
+                    lines,
+                    self.scroll,
+                    body,
+                    row,
+                    d.wi,
+                    widgets[d.wi].items.len(),
+                )
+                .filter(|&to| to != d.from)
                 {
                     let id = &widgets[d.wi].id;
-                    if self.apply(store, json!({"action": "move", "id": id, "item": d.from + 1, "to": to + 1})) {
+                    if self.apply(
+                        store,
+                        json!({"action": "move", "id": id, "item": d.from + 1, "to": to + 1}),
+                    ) {
                         select(self, (d.wi, to));
                     }
                 }
@@ -823,7 +1041,8 @@ impl State {
             }
             // Motion arrives for every cell crossed; only a new target repaints.
             MouseEventKind::Moved => {
-                let at = hover(lines, self.scroll, body, row).and_then(|t| spots.iter().position(|&s| s == t));
+                let at = hover(lines, self.scroll, body, row)
+                    .and_then(|t| spots.iter().position(|&s| s == t));
                 match at.filter(|&p| p != self.sel) {
                     Some(p) => {
                         self.sel = p;
@@ -836,8 +1055,20 @@ impl State {
         }
     }
 
-    fn lines(&self, widgets: &[widgets::Widget], spots: &[(usize, usize)], width: usize) -> Vec<Line> {
-        lines(widgets, spots.get(self.sel).copied(), &self.collapsed, width, &self.mode, self.drag)
+    fn lines(
+        &self,
+        widgets: &[widgets::Widget],
+        spots: &[(usize, usize)],
+        width: usize,
+    ) -> Vec<Line> {
+        lines(
+            widgets,
+            spots.get(self.sel).copied(),
+            &self.collapsed,
+            width,
+            &self.mode,
+            self.drag,
+        )
     }
 }
 
@@ -859,14 +1090,17 @@ fn watch(store: &Store) -> Result<()> {
             stamp = Some(now);
             dirty = false;
             let widgets = store.list();
-            st.collapsed.retain(|id| widgets.iter().any(|x| &x.id == id));
+            st.collapsed
+                .retain(|id| widgets.iter().any(|x| &x.id == id));
             let spots = targets(&widgets, &st.collapsed);
             st.sel = st.sel.min(spots.len().saturating_sub(1));
             let lines = st.lines(&widgets, &spots, width);
             if std::mem::take(&mut st.follow) {
                 let at = lines.iter().position(|l| l.input).or_else(|| {
                     let &(wi, ii) = spots.get(st.sel)?;
-                    lines.iter().position(|l| l.spot == Spot::Hit(Hit::Item(wi, ii)))
+                    lines
+                        .iter()
+                        .position(|l| l.spot == Spot::Hit(Hit::Item(wi, ii)))
                 });
                 if let Some(at) = at {
                     st.scroll = follow(st.scroll, at, body);
@@ -877,7 +1111,17 @@ fn watch(store: &Store) -> Result<()> {
                 || format!("click ○ cycle · double-click edit · drag reorder · {} · agent sees your changes", store.dir().display()),
                 |n| format!("» {n}"),
             );
-            draw(&mut out, &frame(&lines, st.scroll, width, usize::from(h), &hints(&st.mode, st.drag), &info))?;
+            draw(
+                &mut out,
+                &frame(
+                    &lines,
+                    st.scroll,
+                    width,
+                    usize::from(h),
+                    &hints(&st.mode, st.drag),
+                    &info,
+                ),
+            )?;
         }
         if !event::poll(Duration::from_millis(200))? {
             continue;
@@ -941,18 +1185,32 @@ mod tests {
         assert_eq!(parse(&[]).unwrap().0, Cmd::Watch);
         let (cmd, flags) = parse(&args("watch --dir /tmp/x")).unwrap();
         assert_eq!((cmd, flags.dir), (Cmd::Watch, Some("/tmp/x".into())));
-        assert_eq!(parse(&args("list --json")).unwrap().0, Cmd::List { json: true });
+        assert_eq!(
+            parse(&args("list --json")).unwrap().0,
+            Cmd::List { json: true }
+        );
         assert_eq!(
             parse(&args("set t 2 done")).unwrap().0,
-            Cmd::Set { id: "t".into(), n: 2, status: Status::Done }
+            Cmd::Set {
+                id: "t".into(),
+                n: 2,
+                status: Status::Done
+            }
         );
         assert_eq!(
             parse(&args("add t write the docs")).unwrap().0,
-            Cmd::Add { id: "t".into(), text: "write the docs".into() }
+            Cmd::Add {
+                id: "t".into(),
+                text: "write the docs".into()
+            }
         );
         assert_eq!(
             parse(&args("create todo Plan a b")).unwrap().0,
-            Cmd::Create { kind: "todo".into(), title: "Plan".into(), items: vec!["a".into(), "b".into()] }
+            Cmd::Create {
+                kind: "todo".into(),
+                title: "Plan".into(),
+                items: vec!["a".into(), "b".into()]
+            }
         );
         assert_eq!(parse(&args("rm all")).unwrap().0, Cmd::Rm("all".into()));
     }
@@ -1036,8 +1294,14 @@ mod tests {
 
     #[test]
     fn clearing_done_keeps_status_marks() {
-        let items: Vec<_> = ["[x] a", "[~] b", "c"].iter().map(|i| widgets::Item::parse(i)).collect();
-        assert_eq!(without_done(&items), Some(vec!["[~] b".to_owned(), "[ ] c".to_owned()]));
+        let items: Vec<_> = ["[x] a", "[~] b", "c"]
+            .iter()
+            .map(|i| widgets::Item::parse(i))
+            .collect();
+        assert_eq!(
+            without_done(&items),
+            Some(vec!["[~] b".to_owned(), "[ ] c".to_owned()])
+        );
         assert_eq!(without_done(&items[1..]), None);
         let kept = without_done(&items).unwrap();
         assert_eq!(widgets::Item::parse(&kept[0]).status, Status::Doing);
@@ -1047,7 +1311,12 @@ mod tests {
     fn text_input_edits() {
         let mut i = Input::new("ab");
         assert_eq!(i.cur, 2);
-        for c in [KeyCode::Left, KeyCode::Char('X'), KeyCode::Right, KeyCode::Char('Y')] {
+        for c in [
+            KeyCode::Left,
+            KeyCode::Char('X'),
+            KeyCode::Right,
+            KeyCode::Char('Y'),
+        ] {
             assert_eq!(i.key(k(c)), Typed::Editing);
         }
         assert_eq!(i.text(), "aXbY");
@@ -1099,21 +1368,36 @@ mod tests {
         let none = HashSet::new();
         assert_eq!(focus_widget(&list, &[], 0, &none), Some(1));
         assert_eq!(focus_widget(&list, &[(1, 0)], 0, &none), Some(1));
-        assert_eq!(focus_widget(&list, &[], 0, &["t".to_owned()].into()), Some(1));
+        assert_eq!(
+            focus_widget(&list, &[], 0, &["t".to_owned()].into()),
+            Some(1)
+        );
         assert_eq!(focus_widget(&list[..1], &[], 0, &none), None);
     }
 
     #[test]
     fn targets_skip_non_todos_collapsed_and_frame_handles_empty() {
-        let mut list = vec![widgets::Widget::new("n", Kind::Note, "N"), todo(&["a", "b"])];
+        let mut list = vec![
+            widgets::Widget::new("n", Kind::Note, "N"),
+            todo(&["a", "b"]),
+        ];
         let none = HashSet::new();
         assert_eq!(targets(&list, &none), vec![(1, 0), (1, 1)]);
         assert!(targets(&list, &["t".to_owned()].into()).is_empty());
-        let empty = frame(&lines(&[], None, &none, 60, &Mode::Normal, None), 0, 60, 10, "h", "i");
+        let empty = frame(
+            &lines(&[], None, &none, 60, &Mode::Normal, None),
+            0,
+            60,
+            10,
+            "h",
+            "i",
+        );
         assert_eq!(empty.len(), 10);
         assert!(empty.iter().any(|l| l.contains("no widgets yet")));
         // A tiny terminal shows a window of the rows.
-        list[1].items = (0..9).map(|i| widgets::Item::parse(&format!("i{i}"))).collect();
+        list[1].items = (0..9)
+            .map(|i| widgets::Item::parse(&format!("i{i}")))
+            .collect();
         let rows = lines(&list, Some((1, 8)), &none, 60, &Mode::Normal, None);
         let small = frame(&rows, 8, 60, 5, "h", "i");
         assert_eq!(small.len(), 5);
@@ -1122,31 +1406,86 @@ mod tests {
 
     #[test]
     fn add_rows_and_fields_keep_the_layout() {
-        let list = [todo(&["a", "b"]), widgets::Widget::new("n", Kind::Note, "N")];
+        let list = [
+            todo(&["a", "b"]),
+            widgets::Widget::new("n", Kind::Note, "N"),
+        ];
         let none = HashSet::new();
-        let spots = |m: &Mode| lines(&list, None, &none, 40, m, None).iter().map(|l| l.spot).collect::<Vec<_>>();
+        let spots = |m: &Mode| {
+            lines(&list, None, &none, 40, m, None)
+                .iter()
+                .map(|l| l.spot)
+                .collect::<Vec<_>>()
+        };
         let normal = spots(&Mode::Normal);
-        assert_eq!(normal[..4], [Spot::Hit(Hit::Title(0)), Spot::Hit(Hit::Item(0, 0)), Spot::Hit(Hit::Item(0, 1)), Spot::Add(0)]);
+        assert_eq!(
+            normal[..4],
+            [
+                Spot::Hit(Hit::Title(0)),
+                Spot::Hit(Hit::Item(0, 0)),
+                Spot::Hit(Hit::Item(0, 1)),
+                Spot::Add(0)
+            ]
+        );
         assert_eq!(normal[4], Spot::Hit(Hit::Title(1)));
         assert!(!normal.contains(&Spot::Add(1)), "notes have no add row");
         let t = |s: &str| s.to_owned();
         for mode in [
-            Mode::Add { id: t("t"), input: Input::new("new") },
-            Mode::Edit { id: t("t"), item: 1, input: Input::new("B") },
-            Mode::Rename { id: t("t"), input: Input::new("Title") },
+            Mode::Add {
+                id: t("t"),
+                input: Input::new("new"),
+            },
+            Mode::Edit {
+                id: t("t"),
+                item: 1,
+                input: Input::new("B"),
+            },
+            Mode::Rename {
+                id: t("t"),
+                input: Input::new("Title"),
+            },
         ] {
             assert_eq!(spots(&mode), normal, "{mode:?}");
             let ls = lines(&list, None, &none, 40, &mode, None);
-            let field: Vec<String> = ls.iter().filter(|l| l.input).map(|l| strip(&l.text)).collect();
+            let field: Vec<String> = ls
+                .iter()
+                .filter(|l| l.input)
+                .map(|l| strip(&l.text))
+                .collect();
             assert_eq!(field.len(), 1, "{mode:?}");
-            assert!(field[0].contains(&mode.clone().input().unwrap().text()), "{field:?}");
+            assert!(
+                field[0].contains(&mode.clone().input().unwrap().text()),
+                "{field:?}"
+            );
         }
-        let new = lines(&list, None, &none, 40, &Mode::New { input: Input::new("Plan") }, None);
+        let new = lines(
+            &list,
+            None,
+            &none,
+            40,
+            &Mode::New {
+                input: Input::new("Plan"),
+            },
+            None,
+        );
         assert!(strip(&new.last().unwrap().text).contains("new list: Plan"));
         // A folded list has no add row, an empty one does.
-        assert!(!spots_of(&lines(&list, None, &["t".to_owned()].into(), 40, &Mode::Normal, None)).contains(&Spot::Add(0)));
+        assert!(
+            !spots_of(&lines(
+                &list,
+                None,
+                &["t".to_owned()].into(),
+                40,
+                &Mode::Normal,
+                None
+            ))
+            .contains(&Spot::Add(0))
+        );
         let empty = [todo(&[])];
-        assert_eq!(spots_of(&lines(&empty, None, &none, 40, &Mode::Normal, None)), [Spot::Hit(Hit::Title(0)), Spot::Add(0)]);
+        assert_eq!(
+            spots_of(&lines(&empty, None, &none, 40, &Mode::Normal, None)),
+            [Spot::Hit(Hit::Title(0)), Spot::Add(0)]
+        );
     }
 
     fn spots_of(ls: &[Line]) -> Vec<Spot> {
@@ -1157,17 +1496,35 @@ mod tests {
     fn drag_marks_and_drop_targets() {
         let list = [todo(&["a", "b", "c"]), todo(&["z"])];
         let none = HashSet::new();
-        let drag = Drag { wi: 0, from: 0, over: Some(2) };
+        let drag = Drag {
+            wi: 0,
+            from: 0,
+            over: Some(2),
+        };
         let ls = lines(&list, Some((0, 0)), &none, 40, &Mode::Normal, Some(drag));
         let text: Vec<String> = ls.iter().map(|l| strip(&l.text)).collect();
         assert!(text[1].starts_with('↕'), "{text:?}");
         assert!(text[3].starts_with('▼'), "{text:?}");
         assert!(!text.iter().any(|t| t.contains('❯')));
-        let up = lines(&list, None, &none, 40, &Mode::Normal, Some(Drag { wi: 0, from: 2, over: Some(0) }));
+        let up = lines(
+            &list,
+            None,
+            &none,
+            40,
+            &Mode::Normal,
+            Some(Drag {
+                wi: 0,
+                from: 2,
+                over: Some(0),
+            }),
+        );
         assert!(strip(&up[1].text).starts_with('▲'));
         // Rows: 0 title, 1-3 items, 4 add, 5 other title, 6 its item, 7 its add.
         let at = |row| drop_index(&ls, 0, 20, row, 0, 3);
-        assert_eq!((at(0), at(1), at(3), at(4)), (Some(0), Some(0), Some(2), Some(2)));
+        assert_eq!(
+            (at(0), at(1), at(3), at(4)),
+            (Some(0), Some(0), Some(2), Some(2))
+        );
         assert_eq!((at(5), at(6), at(30)), (None, None, None));
         // Scrolled by two, screen row 0 is item 2 ("b").
         assert_eq!(drop_index(&ls, 2, 20, 0, 0, 3), Some(1));
@@ -1198,28 +1555,84 @@ mod tests {
     #[test]
     fn footer_follows_the_mode() {
         assert!(hints(&Mode::Normal, None).contains("a add"));
-        let add = hints(&Mode::Add { id: "t".into(), input: Input::default() }, None);
+        let add = hints(
+            &Mode::Add {
+                id: "t".into(),
+                input: Input::default(),
+            },
+            None,
+        );
         assert!(add.contains("Enter") && add.contains("Esc"), "{add}");
-        assert!(hints(&Mode::Edit { id: "t".into(), item: 0, input: Input::default() }, None).contains("Enter save"));
-        assert!(hints(&Mode::Confirm { id: "t".into(), title: "Plan".into() }, None).contains("“Plan”? y"));
-        assert!(hints(&Mode::Normal, Some(Drag { wi: 0, from: 0, over: None })).contains("release"));
+        assert!(
+            hints(
+                &Mode::Edit {
+                    id: "t".into(),
+                    item: 0,
+                    input: Input::default()
+                },
+                None
+            )
+            .contains("Enter save")
+        );
+        assert!(
+            hints(
+                &Mode::Confirm {
+                    id: "t".into(),
+                    title: "Plan".into()
+                },
+                None
+            )
+            .contains("“Plan”? y")
+        );
+        assert!(
+            hints(
+                &Mode::Normal,
+                Some(Drag {
+                    wi: 0,
+                    from: 0,
+                    over: None
+                })
+            )
+            .contains("release")
+        );
     }
 
     #[test]
     fn viewer_edits_reach_the_store() {
-        let store = Store::at(std::env::temp_dir().join(format!("ui-view-{}", uuid::Uuid::new_v4())));
-        store.apply(&json!({"action": "create", "id": "t", "items": ["a", "[x] b", "c"]}), "agent").unwrap();
+        let store =
+            Store::at(std::env::temp_dir().join(format!("ui-view-{}", uuid::Uuid::new_v4())));
+        store
+            .apply(
+                &json!({"action": "create", "id": "t", "items": ["a", "[x] b", "c"]}),
+                "agent",
+            )
+            .unwrap();
         let mut st = State::default();
         let press = |st: &mut State, code: KeyCode| {
             let w = store.list();
             let spots = targets(&w, &st.collapsed);
             st.on_key(&store, &w, &spots, k(code))
         };
-        let texts = || store.get("t").unwrap().items.iter().map(|i| i.text.clone()).collect::<Vec<_>>();
+        let texts = || {
+            store
+                .get("t")
+                .unwrap()
+                .items
+                .iter()
+                .map(|i| i.text.clone())
+                .collect::<Vec<_>>()
+        };
         // Add two items, then close the field.
         press(&mut st, KeyCode::Char('a'));
         for c in "d\ne\n\n".chars() {
-            press(&mut st, if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) });
+            press(
+                &mut st,
+                if c == '\n' {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Char(c)
+                },
+            );
         }
         assert_eq!(st.mode, Mode::Normal);
         assert_eq!(texts(), ["a", "b", "c", "d", "e"]);
@@ -1228,7 +1641,13 @@ mod tests {
         press(&mut st, KeyCode::Char('!'));
         press(&mut st, KeyCode::Enter);
         press(&mut st, KeyCode::Char('J'));
-        assert_eq!((texts(), st.sel), (vec!["b".into(), "a!".into(), "c".into(), "d".into(), "e".into()], 1));
+        assert_eq!(
+            (texts(), st.sel),
+            (
+                vec!["b".into(), "a!".into(), "c".into(), "d".into(), "e".into()],
+                1
+            )
+        );
         press(&mut st, KeyCode::Char('d'));
         assert_eq!(texts(), ["b", "c", "d", "e"]);
         // Clear done (b), rename, then remove after a y.
@@ -1250,7 +1669,13 @@ mod tests {
             press(&mut st, KeyCode::Char(c));
         }
         press(&mut st, KeyCode::Enter);
-        assert_eq!(st.mode, Mode::Add { id: "plan".into(), input: Input::default() });
+        assert_eq!(
+            st.mode,
+            Mode::Add {
+                id: "plan".into(),
+                input: Input::default()
+            }
+        );
     }
 
     #[test]
