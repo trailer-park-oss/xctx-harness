@@ -1,8 +1,12 @@
 //! Image attachments for prompts: pasted file paths (drag-and-drop) and macOS clipboard images.
 
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(target_os = "macos")]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use std::{fs, path::Path, process::Command};
+#[cfg(target_os = "macos")]
+use std::process::Command;
+use std::{fs, path::Path};
 
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 

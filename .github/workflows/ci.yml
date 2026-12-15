@@ -1,5 +1,7 @@
 # Checks every push and pull request: formatting, Clippy (warnings are errors) and the workspace tests.
-# macOS, because the harness ships inside the macOS xctx app.
+# On Linux: hosted macOS arm64 runners are often not available ("not acquired by Runner ... after multiple
+# attempts"), and the harness needs nothing from macOS to build or test (its macOS-only clipboard code is cfg-gated).
+# xctx's CI builds it on macOS when it bundles the app.
 name: CI
 
 on:
@@ -18,7 +20,7 @@ env:
 jobs:
   ci:
     name: fmt, clippy, tests
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
