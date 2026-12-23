@@ -14,7 +14,66 @@ Write a concise summary another instance of the agent can continue from: the use
 requests, decisions made, work done (commands run, files created or edited and how), current \
 state, open problems, and next steps. Files and paths referenced may since have changed or been \
 deleted, so describe what they contained and what was done to them rather than quoting them; \
-do not reproduce attachments or images, only describe them. Reply with the summary only.";
+do not reproduce attachments or images, only describe them. Always keep decisions, unresolved \
+bugs and open problems, and list the \"Recently touched files\" from the transcript header \
+with what was done to each. Reply with the summary only.";
+
+/// Appended to the system prompt: durable notes that outlive compaction.
+pub const PROGRESS_GUIDANCE: &str = "\nLong multi-step tasks: keep goals, status per item (mark \
+done only after verifying) and decisions in .harness/progress.md in the project root. Read it at \
+the start of a session and after a compaction if it exists.";
+
+/// Added after a compaction summary.
+const PROGRESS_NOTE: &str =
+    "\n\nIf .harness/progress.md exists in the project root, re-read it before continuing.";
+
+/// Recent files to name to the summarizer.
+const RECENT_FILES: usize = 5;
+
+/// Up to `RECENT_FILES` paths from `edit_file`/`bash`-written files in `messages`, newest first.
+pub fn recent_paths(messages: &[Value]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for b in messages
+        .iter()
+        .rev()
+        .flat_map(|m| m["content"].as_array().into_iter().flatten().rev())
+    {
+        if b["type"] != "tool_use" {
+            continue;
+        }
+        let paths: Vec<String> = match b["name"].as_str() {
+            Some("edit_file") => b["input"]["path"]
+                .as_str()
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
+            Some("bash") => b["input"]["command"]
+                .as_str()
+                .map(crate::agent::extract_bash_writes)
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for path in paths {
+            if !out.contains(&path) && out.len() < RECENT_FILES {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Transcript header naming the recent files, or nothing.
+pub fn recent_header(messages: &[Value]) -> String {
+    let paths = recent_paths(messages);
+    if paths.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Recently touched files (newest first): {}\n\n",
+            paths.join(", ")
+        )
+    }
+}
 
 /// Prompt tokens above which a turn starts with a compaction: the window minus room for one
 /// reply (the model's output limit, at least 16k, at most a quarter of the window).
@@ -236,8 +295,9 @@ fn carried_prompts(summary: &str) -> Vec<String> {
 /// History after compaction: the summary plus the user's earlier prompts verbatim as a user
 /// message, an assistant ack so roles alternate, then the verbatim tail (starts with a user message).
 pub fn rebuild(summary: &str, prompts: &[String], tail: Vec<Value>) -> Vec<Value> {
-    let mut content =
-        format!("[Summary of the earlier conversation, compacted to save context]\n\n{summary}");
+    let mut content = format!(
+        "[Summary of the earlier conversation, compacted to save context]\n\n{summary}{PROGRESS_NOTE}"
+    );
     if !prompts.is_empty() {
         content.push_str(VERBATIM_HEADER);
         for prompt in prompts {
@@ -288,6 +348,26 @@ mod tests {
             let tail = &messages[split_point(&messages, keep).unwrap()..];
             assert!(starts_turn(&tail[0]));
         }
+    }
+
+    #[test]
+    fn recent_paths_come_from_edits_and_bash_newest_first() {
+        let call = |name: &str, input: Value| json!({ "role": "assistant", "content": [{ "type": "tool_use", "id": "x", "name": name, "input": input }] });
+        let messages = vec![
+            call("edit_file", json!({ "path": "/a.rs" })),
+            call("bash", json!({ "command": "cat > /b.rs <<EOF\nx\nEOF" })),
+            call("edit_file", json!({ "path": "/a.rs" })),
+            call("memory_search", json!({ "query": "/z" })),
+        ];
+        assert_eq!(recent_paths(&messages), vec!["/a.rs", "/b.rs"]);
+        assert!(recent_header(&messages).starts_with("Recently touched files"));
+        assert_eq!(recent_header(&[]), "");
+        assert!(
+            rebuild("s", &[], Vec::new())[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("progress.md")
+        );
     }
 
     #[test]
