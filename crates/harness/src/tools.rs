@@ -18,7 +18,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const MAX_OUTPUT_BYTES: usize = 30_000;
+/// Output past this is cut to its head and tail; the failure is usually at the end.
+const HEAD_BYTES: usize = 20_000;
+const TAIL_BYTES: usize = 8_000;
+const MAX_OUTPUT_BYTES: usize = HEAD_BYTES + TAIL_BYTES;
 const SEARCH_URL: &str = "https://mcp.exa.ai/mcp";
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// A command still running after this long keeps going as a background job.
@@ -608,17 +611,42 @@ fn with_status(mut text: String, status: std::process::ExitStatus) -> String {
     text
 }
 
-fn truncate(mut text: String) -> String {
-    if text.len() > MAX_OUTPUT_BYTES {
-        let mut end = MAX_OUTPUT_BYTES;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let dropped = text.len() - end;
-        text.truncate(end);
-        text.push_str(&format!("\n…[truncated {dropped} bytes]"));
+/// Keeps the first `HEAD_BYTES` and last `TAIL_BYTES` of long output. The full text goes to a
+/// temp file whose path is in the marker, so the model can read the middle if it needs it.
+fn truncate(text: String) -> String {
+    if text.len() <= MAX_OUTPUT_BYTES {
+        return text;
     }
-    text
+    let mut head = HEAD_BYTES;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - TAIL_BYTES;
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    let dropped = tail - head;
+    let marker = match save_full(&text) {
+        Some(path) => format!(
+            "[… {dropped} bytes truncated; full output at {}]",
+            path.display()
+        ),
+        None => format!("[… {dropped} bytes truncated]"),
+    };
+    format!("{}\n{marker}\n{}", &text[..head], &text[tail..])
+}
+
+fn save_full(text: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = std::env::temp_dir().join(format!("harness-output-{}.txt", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+    std::io::Write::write_all(&mut file, text.as_bytes()).ok()?;
+    Some(path)
 }
 
 #[cfg(test)]
@@ -641,7 +669,24 @@ mod tests {
         );
         let out = super::bash(&cmd, &CancellationToken::new(), super::BASH_TIMEOUT).unwrap();
         assert!(out.ends_with("\n[exit 3]"), "{}", &out[out.len() - 80..]);
-        assert!(out.contains("[truncated "));
+        assert!(out.contains(" bytes truncated; full output at "));
+    }
+
+    #[test]
+    fn truncation_keeps_head_and_tail_and_saves_the_full_output() {
+        let text = format!("HEAD{}é{}TAIL", "a".repeat(40_000), "b".repeat(40_000));
+        let out = super::truncate(text.clone());
+        assert!(out.starts_with("HEAD") && out.ends_with("TAIL"));
+        assert!(out.len() < super::MAX_OUTPUT_BYTES + 200, "{}", out.len());
+        let path = out
+            .split("full output at ")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("marker names the file");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+        let _ = std::fs::remove_file(path);
+        // Short output is untouched.
+        assert_eq!(super::truncate("short".into()), "short");
     }
 
     #[test]
@@ -804,8 +849,8 @@ mod tests {
             &json!({ "command": "python3 -c 'print(\"x\" * 40000)'" }),
         )
         .unwrap();
-        assert!(big.contains("[truncated"), "{big}");
-        assert!(big.len() < 40_000, "{}", big.len());
+        assert!(big.contains("bytes truncated; full output at"), "{big}");
+        assert!(big.len() < 30_000, "{}", big.len());
 
         let missing = run(&ctx, "read_file", &json!({ "path": "x" })).unwrap_err();
         assert!(missing.to_string().contains("unknown tool"));

@@ -305,6 +305,7 @@ impl Agent {
                 .push(json!({ "role": "user", "content": blocks }));
         }
         let mut compacted = false;
+        let mut gate = VerifyGate::default();
         for _ in 0..MAX_STEPS {
             if cancel.is_cancelled() {
                 return Ok(false);
@@ -417,6 +418,11 @@ impl Agent {
                 // Messages typed during the answer keep the turn going.
                 let steer = self.take_steer();
                 if steer.is_empty() {
+                    if gate.should_nudge() {
+                        self.messages
+                            .push(json!({ "role": "user", "content": VERIFY_NUDGE }));
+                        continue;
+                    }
                     if self.budget.is_some() {
                         anyhow::ensure!(!streamed_text.trim().is_empty(), "empty agent answer");
                         crate::agents::report("done", self.spent.cost, Some(&streamed_text));
@@ -483,6 +489,7 @@ impl Agent {
                     break;
                 }
                 *tool_calls += 1;
+                gate.record(name, input, outcome.is_ok());
                 self.log.append_tool(
                     name,
                     shown,
@@ -661,6 +668,47 @@ impl Agent {
             ));
         }
         steer
+    }
+}
+
+/// Sent once per turn when the model is about to finish after changing files without running
+/// anything since.
+const VERIFY_NUDGE: &str = "[harness note] You changed files this turn but have not run any \
+command since the last change. Run the project's tests, build or check now and report the \
+result, or say plainly that you could not.";
+
+/// Completion gate: has this turn edited files and not run a command since?
+#[derive(Default)]
+struct VerifyGate {
+    edited: bool,
+    verified: bool,
+    nudged: bool,
+}
+
+impl VerifyGate {
+    /// Call after each tool call, in order. An `edit_file`/`create_file` or a bash heredoc write
+    /// is an edit; any other `bash` call after it counts as verification.
+    fn record(&mut self, name: &str, input: &Value, ok: bool) {
+        if !ok {
+            return;
+        }
+        let writes = name == "bash"
+            && input["command"]
+                .as_str()
+                .is_some_and(|c| !extract_bash_writes(c).is_empty());
+        if matches!(name, "edit_file" | "create_file") || writes {
+            self.edited = true;
+            self.verified = false;
+        } else if name == "bash" {
+            self.verified = true;
+        }
+    }
+
+    /// True at most once: the first time the turn would end with unverified edits.
+    fn should_nudge(&mut self) -> bool {
+        let nudge = self.edited && !self.verified && !self.nudged;
+        self.nudged |= nudge;
+        nudge
     }
 }
 
@@ -1923,9 +1971,41 @@ fn count(lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        bash_status, cancel_remaining, changed_lines, diff_preview, extract_bash_writes,
-        read_regular, salvage, sanitize, tool_result,
+        VerifyGate, bash_status, cancel_remaining, changed_lines, diff_preview,
+        extract_bash_writes, read_regular, salvage, sanitize, tool_result,
     };
+
+    #[test]
+    fn gate_nudges_once_after_unverified_edits() {
+        let edit = json!({ "path": "a.rs" });
+        let run = json!({ "command": "cargo test" });
+        let write = json!({ "command": "cat > a.rs <<EOF\nx\nEOF" });
+        // Nothing edited: never nudge (a read-only or bash-only turn).
+        let mut g = VerifyGate::default();
+        g.record("bash", &run, true);
+        assert!(!g.should_nudge());
+        // Edit then finish: nudge once, not twice.
+        let mut g = VerifyGate::default();
+        g.record("edit_file", &edit, true);
+        assert!(g.should_nudge());
+        assert!(!g.should_nudge());
+        // Edit then a bash run: verified.
+        let mut g = VerifyGate::default();
+        g.record("edit_file", &edit, true);
+        g.record("bash", &run, true);
+        assert!(!g.should_nudge());
+        // A later edit un-verifies; a bash heredoc write is an edit, not a verification.
+        g.record("edit_file", &edit, true);
+        assert!(g.should_nudge());
+        let mut g = VerifyGate::default();
+        g.record("bash", &run, true);
+        g.record("bash", &write, true);
+        assert!(g.should_nudge());
+        // A failed edit changed nothing.
+        let mut g = VerifyGate::default();
+        g.record("edit_file", &edit, false);
+        assert!(!g.should_nudge());
+    }
 
     #[test]
     fn bash_write_snapshots_skip_devices() {
