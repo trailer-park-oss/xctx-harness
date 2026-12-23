@@ -111,6 +111,10 @@ struct Cli {
     /// Default: on where macOS `sandbox-exec` exists.
     #[arg(long, env = "HARNESS_SANDBOX", value_name = "on|off")]
     sandbox: Option<String>,
+    /// Shell command run after `agents apply`; its output goes back to the model.
+    /// Default: the first line of `.harness/check` in the project root.
+    #[arg(long, env = "HARNESS_CHECK", value_name = "COMMAND")]
+    check: Option<String>,
     /// Resume a saved session: its id (or the start of it), or no value for this folder's latest.
     #[arg(long, value_name = "ID", num_args = 0..=1, default_missing_value = "")]
     resume: Option<String>,
@@ -208,6 +212,10 @@ fn run() -> Result<()> {
     }
     if let Some(notice) = policy::init(cli.sandbox.as_deref())? {
         eprintln!("{notice}");
+    }
+    if let Some(check) = &cli.check {
+        // SAFETY: still single-threaded here; spawned agents inherit the variable.
+        unsafe { std::env::set_var("HARNESS_CHECK", check) };
     }
     interrupt::install()?;
     let mut prompt = cli.prompt.join(" ");
