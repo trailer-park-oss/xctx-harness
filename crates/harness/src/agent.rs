@@ -782,7 +782,7 @@ fn format_thinking_block(
     let prefix_w = ui::display_width(&format!("▸ Thinking · {meta}"));
     let preview_budget = width.saturating_sub(prefix_w + 6);
     let preview = if preview_budget >= 8 {
-        format!(" · {}", ui::fit(&sanitize(lines[0]).trim(), preview_budget))
+        format!(" · {}", ui::fit(sanitize(lines[0]).trim(), preview_budget))
     } else {
         String::new()
     };
