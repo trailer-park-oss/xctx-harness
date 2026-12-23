@@ -236,6 +236,28 @@ impl Checkout {
         format_patch_stat(&patch)
     }
 
+    /// The project check (`HARNESS_CHECK`, else `.harness/check`) run in the project root.
+    pub fn run_check(&self, cancel: &CancellationToken) -> String {
+        let cmd = std::env::var("HARNESS_CHECK")
+            .ok()
+            .or_else(|| fs::read_to_string(self.root.join(".harness/check")).ok())
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().to_owned())
+            });
+        let Some(cmd) = cmd else {
+            return "no check configured (set HARNESS_CHECK or .harness/check)".into();
+        };
+        let quoted = format!("'{}'", self.root.to_string_lossy().replace('\'', "'\\''"));
+        crate::tools::bash(
+            &format!("cd {quoted} && {cmd}"),
+            cancel,
+            Duration::from_secs(300),
+        )
+        .unwrap_or_else(|e| format!("check could not complete: {e}"))
+    }
+
     pub fn handoff_value(&mut self, apply: Option<(&str, &str)>) -> Result<Value> {
         if let Some((token, selection)) = apply {
             let count = self.apply(token, selection)?;
@@ -605,6 +627,28 @@ mod tests {
         apply_files(&root, &changes[..1]).unwrap();
         assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "changed\n");
         assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "mine\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_check_reports_pass_fail_and_missing() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        fs::create_dir_all(root.join(".harness")).unwrap();
+        let work = Checkout {
+            path: root.clone(),
+            root: root.clone(),
+            name: String::new(),
+            review: None,
+            applied: Vec::new(),
+        };
+        let cancel = CancellationToken::new();
+        assert!(work.run_check(&cancel).contains("no check configured"));
+        fs::write(root.join(".harness/check"), "echo fine\n").unwrap();
+        let pass = work.run_check(&cancel);
+        assert!(pass.contains("fine") && pass.contains("[exit 0]"));
+        fs::write(root.join(".harness/check"), "echo broken; exit 3\n").unwrap();
+        let fail = work.run_check(&cancel);
+        assert!(fail.contains("broken") && fail.contains("[exit 3]"));
         fs::remove_dir_all(root).unwrap();
     }
 

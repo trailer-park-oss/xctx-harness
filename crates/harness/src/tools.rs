@@ -474,7 +474,7 @@ fn fresh(job: &mut Job) -> String {
 
 /// Runs `command` in its own process group, so cancelling kills everything it started.
 /// Stdin is closed: the prompt owns the keyboard. After `timeout` it becomes a background job.
-fn bash(command: &str, cancel: &CancellationToken, timeout: Duration) -> Result<String> {
+pub(crate) fn bash(command: &str, cancel: &CancellationToken, timeout: Duration) -> Result<String> {
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(command)
