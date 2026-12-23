@@ -109,6 +109,8 @@ pub struct Llm {
     resolver: AuthResolver,
     model: Model,
     thinking: ThinkingLevel,
+    /// Stable for the process; providers route requests with the same id to the same prompt cache.
+    session_id: String,
 }
 
 impl Llm {
@@ -119,6 +121,7 @@ impl Llm {
             resolver,
             model,
             thinking: ThinkingLevel::Medium,
+            session_id: uuid::Uuid::new_v4().to_string(),
         }
     }
 
@@ -185,6 +188,7 @@ impl Llm {
                 let options = StreamOptions {
                     api_key: auth.auth.api_key,
                     cancel: cancel.clone(),
+                    session_id: Some(self.session_id.clone()),
                     headers: auth.auth.headers,
                     env: auth.env.unwrap_or_default(),
                     reasoning: (self.model.reasoning && self.thinking != ThinkingLevel::Off)
