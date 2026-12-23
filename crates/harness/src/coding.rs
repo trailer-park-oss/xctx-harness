@@ -687,6 +687,34 @@ mod tests {
     }
 
     #[test]
+    fn check_in_checkout_runs_there_and_reuses_the_result_for_the_same_patch() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let path = root.join("checkout");
+        fs::create_dir_all(root.join(".harness")).unwrap();
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("marker"), "in-the-checkout").unwrap();
+        fs::write(root.join(".harness/check"), "cat marker; exit 2\n").unwrap();
+        let mut work = Checkout {
+            path: path.clone(),
+            root: root.clone(),
+            name: String::new(),
+            review: None,
+            applied: Vec::new(),
+            checked: None,
+        };
+        let cancel = CancellationToken::new();
+        let first = work.run_check_in_checkout(&cancel);
+        assert!(
+            first.contains("in-the-checkout") && first.contains("[exit 2]"),
+            "{first}"
+        );
+        // No ovnfs here, so the patch is always empty: the second call is served from the cache.
+        fs::write(root.join(".harness/check"), "echo changed\n").unwrap();
+        assert_eq!(work.run_check_in_checkout(&cancel), first);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn patch_stat_and_file_names_parse_unified_diffs() {
         let patch = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,2 @@\n-old\n+new1\n+new2\ndiff --git a/b.txt b/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+hello\n";
         assert_eq!(format_patch_stat(patch).as_deref(), Some("+3 -1 · 2 files"));
