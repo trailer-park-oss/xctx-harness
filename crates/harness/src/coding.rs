@@ -13,7 +13,8 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const BASH_MAX_BYTES: usize = 30_000;
+/// Most output read from a command; `tools::truncate` then keeps its head and tail for the model.
+const BASH_MAX_BYTES: usize = 4_000_000;
 const BASH_DEFAULT_TIMEOUT: u64 = 60;
 const BASH_MAX_TIMEOUT: u64 = 120;
 
@@ -28,6 +29,16 @@ pub fn run_bash(root: &Path, input: &Value, cancel: &CancellationToken) -> Resul
         .as_u64()
         .unwrap_or(BASH_DEFAULT_TIMEOUT)
         .clamp(1, BASH_MAX_TIMEOUT);
+    run_command(root, command, timeout_secs, cancel)
+}
+
+/// `command` under the sandbox with `root` as its working directory and only writable tree.
+fn run_command(
+    root: &Path,
+    command: &str,
+    timeout_secs: u64,
+    cancel: &CancellationToken,
+) -> Result<String> {
     ensure!(!cancel.is_cancelled(), "cancelled");
 
     let mut child = crate::policy::shell(command, root)
@@ -86,14 +97,7 @@ pub fn run_bash(root: &Path, input: &Value, cancel: &CancellationToken) -> Resul
         }
         combined.extend_from_slice(&err_bytes);
     }
-    let truncated = combined.len() > BASH_MAX_BYTES;
-    if truncated {
-        combined.truncate(BASH_MAX_BYTES);
-    }
-    let mut text = String::from_utf8_lossy(&combined).into_owned();
-    if truncated {
-        text.push_str("\n[output truncated at 30 KB]");
-    }
+    let mut text = crate::tools::truncate(String::from_utf8_lossy(&combined).into_owned());
     if !status.success() {
         let code = status
             .code()
@@ -166,12 +170,16 @@ fn ovnfs(root: &Path, args: &[&str]) -> Result<String> {
     String::from_utf8(output.stdout).context("expected a UTF-8 checkout path or patch")
 }
 
+const NO_CHECK: &str = "no check configured (set HARNESS_CHECK or .harness/check)";
+
 pub struct Checkout {
     pub path: PathBuf,
     root: PathBuf,
     name: String,
     review: Option<(String, String)>,
     applied: Vec<String>,
+    /// (patch, output) of the last check run in the checkout.
+    checked: Option<(String, String)>,
 }
 
 impl Checkout {
@@ -196,6 +204,7 @@ impl Checkout {
             name,
             review: None,
             applied: Vec::new(),
+            checked: None,
         })
     }
 
@@ -209,7 +218,7 @@ impl Checkout {
         Ok(())
     }
 
-    fn pending(&self) -> Result<String> {
+    pub fn pending(&self) -> Result<String> {
         let patch = ovnfs(&self.root, &["diff", &self.name, "-p"])?;
         let mut pending = String::new();
         for file in files(&patch)? {
@@ -233,18 +242,44 @@ impl Checkout {
         format_patch_stat(&patch)
     }
 
-    /// The project check (`HARNESS_CHECK`, else `.harness/check`) run in the project root.
-    pub fn run_check(&self, cancel: &CancellationToken) -> String {
-        let cmd = std::env::var("HARNESS_CHECK")
+    /// The configured project check: `HARNESS_CHECK`, else the first line of `.harness/check`.
+    fn check_command(&self) -> Option<String> {
+        std::env::var("HARNESS_CHECK")
             .ok()
             .or_else(|| fs::read_to_string(self.root.join(".harness/check")).ok())
             .and_then(|s| {
                 s.lines()
                     .find(|l| !l.trim().is_empty())
                     .map(|l| l.trim().to_owned())
-            });
-        let Some(cmd) = cmd else {
-            return "no check configured (set HARNESS_CHECK or .harness/check)".into();
+            })
+    }
+
+    /// The project check run inside this agent's checkout (sandboxed to it), so the report the
+    /// parent reads says whether the child's own changes pass. Output keeps its head and tail.
+    /// Repeated calls for the same patch reuse the first result.
+    pub fn run_check_in_checkout(&mut self, cancel: &CancellationToken) -> String {
+        let Some(cmd) = self.check_command() else {
+            return NO_CHECK.into();
+        };
+        let patch = self.pending().unwrap_or_default();
+        if let Some((seen, result)) = &self.checked
+            && *seen == patch
+        {
+            return result.clone();
+        }
+        match run_command(&self.path, &cmd, 300, cancel) {
+            Ok(result) => {
+                self.checked = Some((patch, result.clone()));
+                result
+            }
+            Err(e) => format!("check could not complete: {e}"),
+        }
+    }
+
+    /// The project check run in the project root, after a patch was applied.
+    pub fn run_check(&self, cancel: &CancellationToken) -> String {
+        let Some(cmd) = self.check_command() else {
+            return NO_CHECK.into();
         };
         let quoted = format!("'{}'", self.root.to_string_lossy().replace('\'', "'\\''"));
         crate::tools::bash(
@@ -595,6 +630,7 @@ mod tests {
             name: String::new(),
             review: None,
             applied: Vec::new(),
+            checked: None,
         };
         let patch = "diff --git a/a b/a\nnew file mode 100644\n--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+first\ndiff --git a/b b/b\nnew file mode 100644\n--- /dev/null\n+++ b/b\n@@ -0,0 +1 @@\n+second\n";
         let key = work.record(patch.to_owned());
@@ -637,6 +673,7 @@ mod tests {
             name: String::new(),
             review: None,
             applied: Vec::new(),
+            checked: None,
         };
         let cancel = CancellationToken::new();
         assert!(work.run_check(&cancel).contains("no check configured"));

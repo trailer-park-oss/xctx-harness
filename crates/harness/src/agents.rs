@@ -667,16 +667,22 @@ pub fn handoff(id: &str, cancel: &tokio_util::sync::CancellationToken) -> Result
         && let Some(work) = &session.checkout
         && !cancel.is_cancelled()
     {
-        match work
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .handoff_value(None)
-        {
+        let mut work = work.lock().unwrap_or_else(|p| p.into_inner());
+        match work.handoff_value(None) {
             Ok(review) => {
+                let has_patch = review.get("review_key").is_some();
                 if let (Some(dst), Some(src)) = (payload.as_object_mut(), review.as_object()) {
                     for (k, v) in src {
                         dst.insert(k.clone(), v.clone());
                     }
+                }
+                if has_patch {
+                    // The child's report ends with what the project check says about its patch.
+                    let check = work.run_check_in_checkout(cancel);
+                    let report = payload["report"].as_str().unwrap_or_default();
+                    payload["report"] = json!(format!(
+                        "{report}\n\n[project check, run in the checkout by the harness]\n{check}"
+                    ));
                 }
             }
             Err(error) => {
@@ -685,6 +691,38 @@ pub fn handoff(id: &str, cancel: &tokio_util::sync::CancellationToken) -> Result
         }
     }
     Ok(payload.to_string())
+}
+
+/// The task and pending patch of a collected coding agent, for an independent review.
+pub fn critique_material(input: &Value) -> Result<(String, String)> {
+    let id = input["id"]
+        .as_str()
+        .context("expected an agent id or @name")?;
+    let session = current_manager()
+        .context("no active agent sessions")?
+        .resolve(id)?;
+    let work = session
+        .checkout
+        .as_ref()
+        .context("not a coding agent")?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    ensure!(
+        session
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .state
+            == "done",
+        "collect a completed coding report first"
+    );
+    let patch = work.pending()?;
+    ensure!(!patch.is_empty(), "no pending changes to review");
+    ensure!(
+        patch.len() <= 100_000,
+        "patch too large for one review; use /agents diff"
+    );
+    Ok((session.task.clone(), patch))
 }
 
 pub fn manage(input: &Value, cancel: &tokio_util::sync::CancellationToken) -> Result<String> {
@@ -723,6 +761,8 @@ pub fn manage(input: &Value, cancel: &tokio_util::sync::CancellationToken) -> Re
             let mut val = work.handoff_value(apply)?;
             if apply.is_some() {
                 val["check"] = json!(work.run_check(cancel));
+            } else if val.get("review_key").is_some() {
+                val["check_in_checkout"] = json!(work.run_check_in_checkout(cancel));
             }
             val["id"] = json!(session.id.to_string());
             val["name"] = json!(session.name);

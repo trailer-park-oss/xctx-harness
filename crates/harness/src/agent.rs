@@ -96,7 +96,7 @@ impl Agent {
                     .filter(|t| t["name"] == "edit_file"),
             );
             tools.push(json!({"name":"create_file","description":"Create a new UTF-8 file in the checkout, including parent directories.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"]}}));
-            tools.push(json!({"name":"bash","description":"Run a shell command in this isolated checkout (e.g., cargo test, linters). Timeout defaults to 60s (max 120s). Output is capped at 30 KB.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}}));
+            tools.push(json!({"name":"bash","description":"Run a shell command in this isolated checkout (e.g., cargo test, linters). Timeout defaults to 60s (max 120s). Long output keeps its first 20 KB and last 8 KB.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}}));
         }
         Self {
             coding,
@@ -236,7 +236,11 @@ impl Agent {
                     "stopped"
                 },
                 self.spent.cost,
-                None,
+                completed
+                    .as_ref()
+                    .err()
+                    .map(|e| format!("{e:#}"))
+                    .as_deref(),
             );
         }
         let start = self.turn_start;
@@ -306,6 +310,7 @@ impl Agent {
         }
         let mut compacted = false;
         let mut gate = VerifyGate::default();
+        let mut repeats = RepeatGuard::default();
         for _ in 0..MAX_STEPS {
             if cancel.is_cancelled() {
                 return Ok(false);
@@ -332,6 +337,14 @@ impl Agent {
                     }
                 }
             }
+            // A delegated agent that has spent most of its budget must report, not keep working.
+            let wrap_up = self
+                .budget
+                .is_some_and(|limit| budget_phase(self.spent.cost, limit) == Phase::WrapUp);
+            if wrap_up {
+                system.to_mut().push_str(WRAP_UP_NOTE);
+            }
+            let tools = if wrap_up { &[][..] } else { &self.tools[..] };
             let mut thinking_text = String::new();
             let mut thinking_flushed = false;
             let mut streamed_text = String::new();
@@ -340,7 +353,7 @@ impl Agent {
                 self.llm.complete(
                     &system,
                     &self.messages,
-                    &self.tools,
+                    tools,
                     cancel,
                     |event| match event {
                         StreamDelta::Thinking(delta) => {
@@ -418,7 +431,7 @@ impl Agent {
                 // Messages typed during the answer keep the turn going.
                 let steer = self.take_steer();
                 if steer.is_empty() {
-                    if gate.should_nudge() {
+                    if !wrap_up && gate.should_nudge() {
                         self.messages
                             .push(json!({ "role": "user", "content": VERIFY_NUDGE }));
                         continue;
@@ -449,6 +462,9 @@ impl Agent {
                 } else {
                     Vec::new()
                 };
+                if self.budget.is_some() && repeats.hit(name, input) {
+                    bail!("stopped: the same `{name}` call repeated {REPEAT_LIMIT} times in a row");
+                }
                 let busy_label = busy_tool_label(name, input, &pre_snapshot);
                 term::set_busy(Some(busy_label.trim()));
                 if self.budget.is_some() {
@@ -476,6 +492,10 @@ impl Agent {
                         cancel,
                         delegate: Some(&|kind, input| match kind {
                             "task" => tasks::run(&self.llm, spent, input, cancel),
+                            "critique" => {
+                                let (task, patch) = crate::agents::critique_material(input)?;
+                                tasks::critique(&self.llm, spent, &task, &patch, cancel)
+                            }
                             "spawn" if self.interactive => {
                                 crate::deck::spawn(input, &self.log.id, &self.llm)
                             }
@@ -560,14 +580,20 @@ impl Agent {
         done
     }
 
+    /// Where cleared tool output is kept. Delegated agents work in the user's tree or a
+    /// checkout whose diff becomes a patch, so only the top-level agent writes there.
+    fn spill_root(&self) -> Option<PathBuf> {
+        self.budget.is_none().then(|| PathBuf::from(self.log.cwd()))
+    }
+
     /// Early stage: past 70% of the window, clear old tool output (no model call) when that is
     /// worth a prompt-cache break.
     fn soft_mask(&mut self) {
-        let root = PathBuf::from(self.log.cwd());
+        let spill = self.spill_root();
         let cleared = compact::mask_old_results(
             &mut self.messages,
             compact::KEEP_TOOL_STEPS,
-            Some(&root),
+            spill.as_deref(),
             compact::MIN_MASK_BYTES,
         );
         if cleared > 0 {
@@ -583,10 +609,11 @@ impl Agent {
     /// the threshold) summarizes older turns with one model call. `Ok(false)` if nothing changed.
     fn compact(&mut self, kind: Compaction, cancel: &CancellationToken) -> Result<bool> {
         let root = PathBuf::from(self.log.cwd());
+        let spill = self.spill_root();
         let cleared = compact::mask_old_results(
             &mut self.messages,
             compact::KEEP_TOOL_STEPS,
-            Some(&root),
+            spill.as_deref(),
             compact::MIN_MASK_BYTES,
         );
         let model = self.llm.model();
@@ -670,6 +697,51 @@ impl Agent {
         steer
     }
 }
+
+/// Consecutive identical tool calls a delegated agent may make before it is stopped.
+const REPEAT_LIMIT: usize = 3;
+
+/// Counts consecutive identical (name, input) tool calls.
+#[derive(Default)]
+struct RepeatGuard {
+    last: Option<(String, String)>,
+    count: usize,
+}
+
+impl RepeatGuard {
+    /// True when this call is the `REPEAT_LIMIT`th identical one in a row.
+    fn hit(&mut self, name: &str, input: &Value) -> bool {
+        let key = (name.to_owned(), input.to_string());
+        if self.last.as_ref() == Some(&key) {
+            self.count += 1;
+        } else {
+            self.last = Some(key);
+            self.count = 1;
+        }
+        self.count >= REPEAT_LIMIT
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Phase {
+    Working,
+    /// 80% of the budget is spent: finish with a report.
+    WrapUp,
+    Exhausted,
+}
+
+fn budget_phase(spent: f64, limit: f64) -> Phase {
+    if spent >= limit {
+        Phase::Exhausted
+    } else if spent >= limit * 0.8 {
+        Phase::WrapUp
+    } else {
+        Phase::Working
+    }
+}
+
+const WRAP_UP_NOTE: &str = "\nBudget nearly spent: do not call any more tools. Write your final \
+report now from what you have, and say what remains undone.";
 
 /// Sent once per turn when the model is about to finish after changing files without running
 /// anything since.
@@ -1971,9 +2043,34 @@ fn count(lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        VerifyGate, bash_status, cancel_remaining, changed_lines, diff_preview,
-        extract_bash_writes, read_regular, salvage, sanitize, tool_result,
+        Phase, RepeatGuard, VerifyGate, bash_status, budget_phase, cancel_remaining, changed_lines,
+        diff_preview, extract_bash_writes, read_regular, salvage, sanitize, tool_result,
     };
+
+    #[test]
+    fn repeat_guard_trips_on_the_third_identical_call_in_a_row() {
+        let a = json!({ "path": "x" });
+        let mut g = RepeatGuard::default();
+        assert!(!g.hit("inspect", &a));
+        assert!(!g.hit("inspect", &a));
+        assert!(g.hit("inspect", &a));
+        // A different call or input resets the count.
+        let mut g = RepeatGuard::default();
+        assert!(!g.hit("inspect", &a));
+        assert!(!g.hit("inspect", &a));
+        assert!(!g.hit("inspect", &json!({ "path": "y" })));
+        assert!(!g.hit("bash", &a));
+        assert!(!g.hit("inspect", &a));
+        assert!(!g.hit("inspect", &a));
+    }
+
+    #[test]
+    fn budget_phases_wrap_up_at_eighty_percent() {
+        assert_eq!(budget_phase(0.79, 1.0), Phase::Working);
+        assert_eq!(budget_phase(0.8, 1.0), Phase::WrapUp);
+        assert_eq!(budget_phase(0.99, 1.0), Phase::WrapUp);
+        assert_eq!(budget_phase(1.0, 1.0), Phase::Exhausted);
+    }
 
     #[test]
     fn gate_nudges_once_after_unverified_edits() {

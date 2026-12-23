@@ -8,9 +8,9 @@ use serde_json::Value;
 
 pub const GUIDANCE: &str = "\nAgent Deck (interactive session):
 When the user requests a background agent or delegated edits, call `spawn` once per independent assignment. \
-Give each a self-contained goal, paths, constraints and expected result. Keep write scopes disjoint. \
+Give each a self-contained objective, scope paths, 'done when' and what is already known, plus constraints. Keep write scopes disjoint. \
 Research is read-only (optional folder). For coding set coding=true, omit folder and start at a Git root with ovnfs on PATH. \
-A coding agent edits text and runs focused tests/linters via bash in a private checkout, and never edits the parent directly. \
+A coding agent edits text and runs focused tests/linters via bash in a private checkout, and never edits the parent directly; its report ends with the project check run in that checkout. \
 Optional model and thinking (off|minimal|low|medium|high|xhigh|max) override defaults per agent. \
 Four cards maximum, $1 default reported-cost budget each, checked between calls; unpriced calls may report zero. \
 Do not silently switch to direct edits on failure. A returned ID means started, not finished. \
@@ -19,7 +19,7 @@ Set background=true only for launch-only requests. Otherwise the harness collect
 Never respawn running work. Use `agents` (accepts id, prefix, or @name) with action=wait if still running, or report for uncollected completed work. \
 For needs-you, relay the question and suggest @name <reply>. Never treat a question or timeout as a final report. \
 Synthesize research directly. For requested implementation, inspect the returned patch (agents action=review if missing), \
-and action=apply with id, the returned review_key in review, and files=all or a comma-separated selection. Verify changes in the parent. After apply the harness runs the project check and returns it as `check`; \
+and action=apply with id, the returned review_key in review, and files=all or a comma-separated selection. For a diff over about 100 lines, optionally call agents action=critique with the id first: an independent reviewer that sees only the task and the patch returns a verdict and issues. Verify changes in the parent. After apply the harness runs the project check and returns it as `check`; \
 treat a failing check as unfinished work, fix it, and never finish or retire an agent whose changes fail it. \
 Only apply in-scope requested edits. For review-only, status, or user-managed work, leave the card and files alone. \
 If stale, review again; on conflicts leave pending edits intact. Use action=finish on your own collected agents after integration and verification \

@@ -104,6 +104,19 @@ pub fn parse_thinking(input: &str) -> Option<ThinkingLevel> {
     }
 }
 
+/// The cheaper model for delegated helpers, when `HARNESS_CHEAP_MODEL` names one that resolves
+/// (`provider/id`, an id, or part of a name). `None` means: use the session's model.
+pub fn cheap() -> Option<Llm> {
+    let name = std::env::var("HARNESS_CHEAP_MODEL").ok()?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let registry = providers::registry();
+    let model = providers::select_model(&registry, name).ok()?;
+    Some(Llm::new(model, providers::resolver(&registry)))
+}
+
 pub struct Llm {
     runtime: &'static Runtime,
     resolver: AuthResolver,
