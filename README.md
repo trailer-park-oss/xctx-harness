@@ -129,7 +129,7 @@ The model can use:
 - `web_search` for current docs and the web
 - `task` for up to four parallel, read-only investigations. Ask the harness to delegate independent questions and include relevant paths. Each agent gets a fresh conversation with the same model, can list directories and read files under the working directory, and returns an answer or error. Interrupting the parent cancels the batch.
 
-Tools never ask for approval: writes, edits and commands run immediately in the working directory. Use it in a repository you can reset. `bash` runs with stdin closed, in its own process group, so an interrupt kills everything it started.
+Tools never ask for approval: writes, edits and commands run immediately. Instead they are contained. On macOS, `bash` runs under `sandbox-exec` and `edit_file` is path-checked: writes are allowed only in the working directory, `/tmp`, the system temp folders and the harness data directory, and a write elsewhere fails with a clear error. Reads and network stay open, so the sandbox limits damage to your files, not data exfiltration, and tools that cache elsewhere (for example `~/.cargo` downloads) may fail. Isolated coding agents' `bash` is sandboxed to their checkout. Turn it off with `--sandbox off` or `HARNESS_SANDBOX=off`; off is the default where `sandbox-exec` is missing, with a startup notice. Still use a repository you can reset. `bash` runs with stdin closed, in its own process group, so an interrupt kills everything it started.
 
 The parent gets up to 40 model calls per message. Each delegated investigation gets up to 8 additional calls, billed to the session total.
 

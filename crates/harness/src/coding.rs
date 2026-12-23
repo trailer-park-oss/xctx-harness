@@ -30,10 +30,7 @@ pub fn run_bash(root: &Path, input: &Value, cancel: &CancellationToken) -> Resul
         .clamp(1, BASH_MAX_TIMEOUT);
     ensure!(!cancel.is_cancelled(), "cancelled");
 
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(root)
+    let mut child = crate::policy::shell(command, root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

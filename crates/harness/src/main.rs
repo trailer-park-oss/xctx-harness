@@ -10,6 +10,7 @@ mod image;
 mod interrupt;
 mod llm;
 mod models;
+mod policy;
 mod providers;
 mod render;
 mod repl;
@@ -105,6 +106,10 @@ struct Cli {
     /// Thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
     #[arg(long, env = "HARNESS_THINKING")]
     thinking: Option<String>,
+    /// Limit `bash` and `edit_file` writes to the working directory and temp dirs: `on` or `off`.
+    /// Default: on where macOS `sandbox-exec` exists.
+    #[arg(long, env = "HARNESS_SANDBOX", value_name = "on|off")]
+    sandbox: Option<String>,
     /// Resume a saved session: its id (or the start of it), or no value for this folder's latest.
     #[arg(long, value_name = "ID", num_args = 0..=1, default_missing_value = "")]
     resume: Option<String>,
@@ -199,6 +204,9 @@ fn run() -> Result<()> {
     if let Some(folder) = &cli.folder {
         deck::check_budget(cli.budget.unwrap())?;
         std::env::set_current_dir(folder)?;
+    }
+    if let Some(notice) = policy::init(cli.sandbox.as_deref())? {
+        eprintln!("{notice}");
     }
     interrupt::install()?;
     let mut prompt = cli.prompt.join(" ");

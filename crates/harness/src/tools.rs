@@ -8,7 +8,7 @@ use std::{
     fs,
     io::Read,
     os::unix::process::CommandExt,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
@@ -267,7 +267,9 @@ fn arg<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 fn edit_file(_: &Ctx, input: &Value) -> Result<String> {
-    replace_unique(std::path::Path::new(arg(input, "path")?), input)
+    let cwd = std::env::current_dir()?;
+    let path = crate::policy::check_path(&cwd, std::path::Path::new(arg(input, "path")?))?;
+    replace_unique(&path, input)
 }
 
 pub(crate) fn replace_unique(file: &std::path::Path, input: &Value) -> Result<String> {
@@ -475,9 +477,7 @@ fn fresh(job: &mut Job) -> String {
 /// Runs `command` in its own process group, so cancelling kills everything it started.
 /// Stdin is closed: the prompt owns the keyboard. After `timeout` it becomes a background job.
 fn bash(command: &str, cancel: &CancellationToken, timeout: Duration) -> Result<String> {
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(command)
+    let mut child = crate::policy::shell(command, &std::env::current_dir()?)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -521,10 +521,8 @@ fn bash(command: &str, cancel: &CancellationToken, timeout: Duration) -> Result<
         let _ = reader.join();
     }
     let bytes = out.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    Ok(with_status(
-        truncate(String::from_utf8_lossy(&bytes).into_owned()),
-        status,
-    ))
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(with_status(truncate(crate::policy::explain(text)), status))
 }
 
 /// Keep a timed-out command running as a job, or kill it when too many jobs are running.
