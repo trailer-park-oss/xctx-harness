@@ -60,8 +60,8 @@ Scope: `harness/src/session.rs`, `harness/src/main.rs`, `hypo-core/src/parse.rs`
 
 ### H-7 Project instruction files (S)
 Scope: `harness/src/main.rs` (`system_prompt`).
-- [ ] Read `AGENTS.md` / `CLAUDE.md` from the working directory up to the git root.
-- [ ] Size cap, and a startup line listing which files were loaded.
+- [x] Read `AGENTS.md` / `CLAUDE.md` from the working directory up to the git root.
+- [x] Size cap, and a startup line listing which files were loaded.
 
 ### H-8 Memory search at scale (M)
 Why: `search` loads every row on each query.

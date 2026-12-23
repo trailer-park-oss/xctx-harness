@@ -25,6 +25,11 @@ impl Spent {
         self.cost += usage.cost.total;
     }
 
+    /// Share of prompt tokens served from the provider's cache, 0-100.
+    pub fn hit_percent(&self) -> u64 {
+        (self.cached * 100).checked_div(self.input).unwrap_or(0)
+    }
+
     /// What was used since `earlier`, a copy of these totals taken before.
     pub fn since(&self, earlier: &Spent) -> Spent {
         Spent {
@@ -134,11 +139,12 @@ pub fn view(model: &Model, connected: bool, spent: Option<&Spent>) -> Vec<String
             return "nothing yet".to_owned();
         }
         let mut used = format!(
-            "{} model call{} · {} in ({} cached) · {} out",
+            "{} model call{} · {} in ({} cached, {}% hit) · {} out",
             spent.calls,
             if spent.calls == 1 { "" } else { "s" },
             short(spent.input),
             short(spent.cached),
+            spent.hit_percent(),
             short(spent.output),
         );
         if spent.cost > 0.0 {
@@ -181,6 +187,13 @@ pub fn view(model: &Model, connected: bool, spent: Option<&Spent>) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hit_percent_is_cached_share_of_input() {
+        let spent = Spent { input: 200, cached: 150, ..Spent::default() };
+        assert_eq!(spent.hit_percent(), 75);
+        assert_eq!(Spent::default().hit_percent(), 0);
+    }
 
     #[test]
     fn numbers_drop_trailing_zeros() {
