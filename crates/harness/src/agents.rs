@@ -721,6 +721,9 @@ pub fn manage(input: &Value, cancel: &tokio_util::sync::CancellationToken) -> Re
                 None
             };
             let mut val = work.handoff_value(apply)?;
+            if apply.is_some() {
+                val["check"] = json!(work.run_check(cancel));
+            }
             val["id"] = json!(session.id.to_string());
             val["name"] = json!(session.name);
             Ok(val.to_string())

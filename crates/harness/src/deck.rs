@@ -19,7 +19,8 @@ Set background=true only for launch-only requests. Otherwise the harness collect
 Never respawn running work. Use `agents` (accepts id, prefix, or @name) with action=wait if still running, or report for uncollected completed work. \
 For needs-you, relay the question and suggest @name <reply>. Never treat a question or timeout as a final report. \
 Synthesize research directly. For requested implementation, inspect the returned patch (agents action=review if missing), \
-and action=apply with id, the returned review_key in review, and files=all or a comma-separated selection. Verify changes in the parent. \
+and action=apply with id, the returned review_key in review, and files=all or a comma-separated selection. Verify changes in the parent. After apply the harness runs the project check and returns it as `check`; \
+treat a failing check as unfinished work, fix it, and never finish or retire an agent whose changes fail it. \
 Only apply in-scope requested edits. For review-only, status, or user-managed work, leave the card and files alone. \
 If stale, review again; on conflicts leave pending edits intact. Use action=finish on your own collected agents after integration and verification \
 to release their slots. Never delete unapplied edits. Do not run slash commands in bash.\n";
