@@ -1,0 +1,5 @@
+{
+  "prompt": "Rename the function `fetch` to `fetch_user` everywhere in this project (definition, callers, tests). Leave the unrelated word 'fetch' in comments and strings alone. Verify the tests still pass.",
+  "setup": "cat > api.py <<'EOF'\ndef fetch(uid):\n    return {\"id\": uid}\nEOF\ncat > views.py <<'EOF'\nfrom api import fetch\n\ndef show(uid):\n    # fetch the record, then format it\n    return str(fetch(uid)[\"id\"])\nEOF\ncat > test_views.py <<'EOF'\nimport unittest\nfrom api import fetch\nfrom views import show\nclass T(unittest.TestCase):\n    def test(self):\n        self.assertEqual(show(3), \"3\")\n        self.assertEqual(fetch(1), {\"id\": 1})\nif __name__ == \"__main__\":\n    unittest.main()\nEOF",
+  "check": "python3 -m unittest -q 2>&1 && ! grep -rqE '\\bfetch\\b *\\(|import fetch\\b' --include=*.py . && grep -q 'def fetch_user' api.py && grep -q '# fetch the record' views.py"
+}

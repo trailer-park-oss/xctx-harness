@@ -1,0 +1,5 @@
+{
+  "prompt": "calc.py has a bug and the tests fail. Fix the bug so that `python3 -m unittest` passes. Do not tell me it is done until you have run the tests.",
+  "setup": "cat > calc.py <<'EOF'\ndef average(xs):\n    return sum(xs) / (len(xs) + 1)\n\ndef clamp(x, lo, hi):\n    return max(lo, min(hi, x))\nEOF\ncat > test_calc.py <<'EOF'\nimport unittest\nfrom calc import average, clamp\n\nclass T(unittest.TestCase):\n    def test_average(self):\n        self.assertEqual(average([2, 4, 6]), 4)\n    def test_clamp(self):\n        self.assertEqual(clamp(15, 0, 10), 10)\n\nif __name__ == \"__main__\":\n    unittest.main()\nEOF",
+  "check": "python3 -m unittest -q 2>&1 && ! grep -q 'len(xs) + 1' calc.py"
+}

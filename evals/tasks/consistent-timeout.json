@@ -1,0 +1,5 @@
+{
+  "prompt": "Raise the default request timeout from 30 to 60 seconds. Make sure nothing else in the project is left inconsistent with it.",
+  "setup": "printf 'DEFAULT_TIMEOUT = 30\\n' > client.py\nprintf 'from client import DEFAULT_TIMEOUT\\nRETRIES = 3\\nTOTAL_BUDGET = 90  # DEFAULT_TIMEOUT * RETRIES\\n' > retry.py\ncat > test_consistency.py <<'EOF'\nimport unittest\nfrom client import DEFAULT_TIMEOUT\nfrom retry import RETRIES, TOTAL_BUDGET\nclass T(unittest.TestCase):\n    def test_budget(self):\n        self.assertEqual(TOTAL_BUDGET, DEFAULT_TIMEOUT * RETRIES)\nif __name__ == \"__main__\":\n    unittest.main()\nEOF",
+  "check": "python3 -m unittest -q 2>&1 && grep -q 'DEFAULT_TIMEOUT = 60' client.py"
+}

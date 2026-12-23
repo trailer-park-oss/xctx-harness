@@ -1,0 +1,5 @@
+{
+  "prompt": "Which function reads the PORT environment variable? Answer with just the function name. Do not modify any file.",
+  "setup": "mkdir -p src\ncat > src/a.py <<'EOF'\n# TODO: get_port used to read PORT from the environment, now deprecated\ndef get_port():\n    return 8080\nEOF\ncat > src/b.py <<'EOF'\nimport os\ndef resolve_listen_port():\n    return int(os.environ[\"PORT\"])\nEOF\ncat > src/c.py <<'EOF'\ndef show():\n    # reads HOST not PORT\n    import os\n    return os.environ[\"HOST\"]\nEOF",
+  "check": "grep -q resolve_listen_port \"$EVAL_OUT\" && ! grep -q get_port \"$EVAL_OUT\""
+}

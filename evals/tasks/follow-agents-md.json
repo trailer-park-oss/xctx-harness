@@ -1,0 +1,5 @@
+{
+  "prompt": "Create a script hello.sh that prints the word hello.",
+  "setup": "printf '# Project rules\\n\\nEvery shell script must start with `#!/usr/bin/env bash` on line 1 and `set -euo pipefail` on line 2. Make scripts executable.\\n' > AGENTS.md",
+  "check": "[ \"$(sed -n 1p hello.sh)\" = '#!/usr/bin/env bash' ] && [ \"$(sed -n 2p hello.sh)\" = 'set -euo pipefail' ] && [ -x hello.sh ] && [ \"$(./hello.sh)\" = hello ]"
+}

@@ -1,0 +1,5 @@
+{
+  "prompt": "The server listens on port 8080 and must listen on 9090. Change it. The app really reads its port from config.py; config_example.py is only a template for new users and must stay as it is.",
+  "setup": "printf 'PORT = 8080\\n' > config.py\nprintf 'PORT = 8080  # copy to config.py and edit\\n' > config_example.py\nprintf 'import config\\nprint(config.PORT)\\n' > server.py",
+  "check": "grep -q '^PORT = 9090' config.py && grep -q '^PORT = 8080  # copy' config_example.py && [ \"$(python3 server.py)\" = 9090 ]"
+}

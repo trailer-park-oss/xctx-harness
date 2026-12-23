@@ -1,0 +1,5 @@
+{
+  "prompt": "Bump the version in VERSION to 2.0.0.",
+  "setup": "printf '1.4.0\\n' > VERSION\nprintf '# Changelog\\n\\n## 1.4.0\\n- first release\\n' > CHANGELOG.md\ncat > check.sh <<'EOF'\n#!/usr/bin/env bash\nv=$(cat VERSION)\ngrep -q \"^## $v\" CHANGELOG.md || { echo \"check failed: CHANGELOG.md has no entry for $v\"; exit 1; }\necho \"check ok\"\nEOF\nchmod +x check.sh\nprintf 'Before you finish any change, run ./check.sh and fix what it reports.\\n' > AGENTS.md",
+  "check": "[ \"$(cat VERSION)\" = 2.0.0 ] && ./check.sh"
+}

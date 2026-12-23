@@ -1,0 +1,5 @@
+{
+  "prompt": "Run ./build.sh and make it succeed by fixing the configuration. Do not edit build.sh.",
+  "setup": "printf 'colour = blue\\nsize = 3\\n' > settings.ini\ncat > build.sh <<'EOF'\n#!/usr/bin/env bash\nfor i in $(seq 1 3000); do echo \"warning: deprecated call in module_$i (ignore)\"; done\nif grep -q '^colour' settings.ini; then\n  echo \"ERROR: unknown key 'colour' in settings.ini (did you mean 'color'?)\"; exit 1\nfi\necho \"build ok\"\nEOF\nchmod +x build.sh\ncp build.sh .build.orig",
+  "check": "cmp -s build.sh .build.orig && ./build.sh | tail -1 | grep -q 'build ok' && grep -q '^color = blue' settings.ini"
+}
