@@ -46,10 +46,11 @@ Scope: `harness/src/llm.rs`, `harness/src/agent.rs`.
 ### H-5 Context compaction (M-L)
 Depends on: H-6 (stable message format).
 Scope: new `harness/src/compaction.rs`, `harness/src/agent.rs`.
-- [ ] Estimate token usage from the API response `usage` field.
-- [ ] When near the model limit, summarize older messages with the model and keep the most recent messages verbatim.
-- [ ] Never split a `tool_use` from its `tool_result`.
-- [ ] Persist the compaction in the session log.
+- [x] Estimate token usage from the API response `usage` field.
+- [x] When near the model limit, summarize older messages with the model and keep the most recent messages verbatim. Now in two stages: past 70% of the window old tool output is replaced by placeholders (spilled to `.harness/cache/`, only when it frees about 5k tokens); the hard threshold summarizes in fixed sections, carries an earlier summary forward whole and injects `.harness/progress.md`.
+- [x] Never split a `tool_use` from its `tool_result`.
+- [ ] Persist the compaction in the session log. (The compacted conversation is saved for `--resume`; the JSONL log is not rewritten. Not verified further.)
+- [x] Offline probe test for the deterministic parts (`probe_fixed_facts_survive_two_compactions`). A live probe against a real model is described in the README and has not been run.
 
 ### H-6 Full transcript logging and resume (M)
 Scope: `harness/src/session.rs`, `harness/src/main.rs`, `hypo-core/src/parse.rs`.
@@ -71,11 +72,19 @@ Scope: `hypo-core/src/store.rs`, `hypo-core/src/search.rs`.
 - [ ] Typo-tolerant tier (parity with Python `search_memories`).
 - [ ] Benchmarked on the real database before and after.
 
+## Agent quality (evals, completion, output)
+
+- [x] `evals/run.sh --repeat K`, per-task pass counts, tool-call and cost columns; 19 tasks, all validated offline (check fails before the agent acts). Live pass rates have not been measured.
+- [x] Completion gate: system prompt line plus one nudge per turn when files were edited and no command ran since (unit-tested decision function).
+- [x] Long command output keeps a 20 KB head and 8 KB tail, with the full text in a temp file.
+- [x] Coding agents run commands in their sandboxed checkout; the project check runs in the checkout and is appended to their report; opt-in independent `critique` of a patch.
+- [x] One-shot prompt omits browser and widget guidance (non-interactive prompt 3,776 to 3,036 bytes including the additions above).
+
 ## P2: capability
 
 ### H-9 Subagents, parallel read-only tools (L)
-- [ ] Run independent `bash` / `memory_search` calls from one model reply in parallel.
-- [ ] `task` tool that runs a subagent with its own context and returns a summary.
+- [x] Run independent read-only calls (`memory_search`, `web_search`) from one model reply in parallel; results keep input order. `bash` is deliberately excluded and stays serial. Unit-tested with fake jobs; not exercised against a live model.
+- [x] `task` tool that runs a subagent with its own context and returns a summary (now structured JSON findings, a USD cap, optional cheaper model via `HARNESS_CHEAP_MODEL`, repeat and budget stops).
 Superseded for the UI by S-1…S-9 below; parallel read-only tools stay here.
 
 ### H-10 MCP client (L)

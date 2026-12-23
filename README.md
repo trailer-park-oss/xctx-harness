@@ -111,9 +111,11 @@ The Deck holds four agents. `/spawn` agents can inspect directories and read tex
 
 You can also ask in plain language: “Start two coding agents. Have one update the parser and the other add fixtures. Leave both changes for review.” The interactive harness sees each agent's current state. Ask “Which agents are ready?” or “What does the parser agent need?” For one combined read-only answer, ask for parallel research instead.
 
-From a Git project root with `ovnfs` on PATH, run `/code add input validation to the parser`. Each coding agent starts from a private checkout including your local edits. It can create and edit text files, but cannot run shell commands. The model can request the same mode with `spawn` and `coding: true`.
+From a Git project root with `ovnfs` on PATH, run `/code add input validation to the parser`. Each coding agent starts from a private checkout including your local edits. It can create and edit text files and run commands (tests, linters) with `bash`, sandboxed to its checkout (60 s by default, 120 s at most). The model can request the same mode with `spawn` and `coding: true`. When a coding agent finishes, the harness runs the project check (`--check`, `HARNESS_CHECK` or `.harness/check`) in its checkout and appends the result to its report; the same check runs in your tree after an apply.
 
 Ask the parent to implement a change with coding agents and it can review their patches, apply selected files, run checks and close finished cards. Ask it to leave the changes for review if you want to decide yourself. Unapplied edits prevent automatic retirement.
+
+For a large diff, `agents` action `critique` (opt-in, one extra model call) asks an independent reviewer that sees only the task text and the patch, not the coder's transcript, for a verdict and a short issue list.
 
 For manual review, run `/agents diff <name>` and `/agents apply <name> <review-code> 1,3` with the code shown under the diff. Use `all` for every pending file. Changes stay unstaged. A changed patch needs fresh review. A conflict rejects the batch.
 
@@ -127,17 +129,25 @@ The model can use:
 - `edit_file` for a unique in-place text replacement
 - `memory_search` for past sessions
 - `web_search` for current docs and the web
-- `task` for up to four parallel, read-only investigations. Ask the harness to delegate independent questions and include relevant paths. Each agent gets a fresh conversation with the same model, can list directories and read files under the working directory, and returns an answer or error. Interrupting the parent cancels the batch.
+- `task` for up to four parallel, read-only investigations. Each task states the objective, scope paths, a "done when" and what is already known. Each agent gets a fresh conversation, can list directories and read files under the working directory, and returns a JSON report (`findings` with claim, path and confidence, plus `unverified`). A malformed report is requested once more, then returned as raw text. Each has a USD cap (`budget`, default $0.50), and runs on the model named by `HARNESS_CHEAP_MODEL` when that is set (it also runs `critique`). A child that repeats the same read three times is stopped. Interrupting the parent cancels the batch.
 
 Tools never ask for approval: writes, edits and commands run immediately. Instead they are contained. On macOS, `bash` runs under `sandbox-exec` and `edit_file` is path-checked: writes are allowed only in the working directory, `/tmp`, the system temp folders and the harness data directory, and a write elsewhere fails with a clear error. Reads and network stay open, so the sandbox limits damage to your files, not data exfiltration, and tools that cache elsewhere (for example `~/.cargo` downloads) may fail. Isolated coding agents' `bash` is sandboxed to their checkout. Turn it off with `--sandbox off` or `HARNESS_SANDBOX=off`; off is the default where `sandbox-exec` is missing, with a startup notice. Still use a repository you can reset. `bash` runs with stdin closed, in its own process group, so an interrupt kills everything it started.
 
-The parent gets up to 40 model calls per message. Each delegated investigation gets up to 8 additional calls, billed to the session total.
+The parent gets up to 40 model calls per message. Each delegated investigation gets up to 8 additional calls (9 if its report needs one repair), billed to the session total. When one reply holds only `memory_search` and `web_search` calls, they run concurrently and their results come back in order; any reply with another tool runs serially.
+
+Spawned research and coding agents stop when the same tool call (same name and input) repeats three times in a row, and are told to write their final report, with no more tools, once 80% of their budget is spent.
+
+Command output over 28 KB keeps its first 20 KB and last 8 KB, where test failures usually are; the full output is saved to a temp file named in the marker. Before ending a turn in which it changed files and has run no command since, the agent is nudged once to run the tests or build and report the result. The system prompt also asks for this.
 
 ## Memory
 
 At startup the harness indexes the last 7 days of sessions from Cursor, Claude, Codex, and Copilot, plus its own. It puts the latest sessions from the current folder into the prompt, and the model can search the rest with `memory_search`.
 
 Skip the indexing with `--no-sync`.
+
+### Long sessions
+
+The harness clears old tool output first, then summarizes. Past 70% of the context window it replaces tool results older than the last 6 tool steps with a one-line placeholder, but only when that frees at least about 5k tokens (changing old messages breaks the provider's prompt cache); the original text is saved to `.harness/cache/<tool_use_id>.txt` and the placeholder names the file, so the model can read it again. Error results and `edit_file` results are kept. Near the end of the window the older turns are summarized in fixed sections (goal and constraints, decisions, files read and edited, commands and check state, open problems, next step). An earlier summary is carried forward whole, your own messages are kept verbatim, and `.harness/progress.md` (up to 8 KB) is put into the summary message when it exists. Up to 15 recently edited files and 15 recently read files (read files are guessed from `cat`, `head`, `tail` and `sed -n` commands) are named to the summarizer.
 
 Every session is also logged as JSONL under `harness-sessions/` in the data directory.
 
@@ -174,25 +184,17 @@ Results are grouped by day, with one color per source. `resume` starts `agent`, 
 
 ## Evals
 
-`evals/` holds a few cheap tasks drawn from real failures (answering before tool results exist, over-editing, stray files). Each `evals/tasks/*.json` has a `prompt`, a `setup` shell snippet and a `check` command that exits 0 when the result is right. Grading looks at the output state, not the path.
-
-```sh
-evals/run.sh --validate          # offline: check each task's check fails before the agent acts
-HARNESS_MODEL=anthropic/claude-sonnet-5-5 evals/run.sh [task ...]   # live, needs credentials
-```
-
-The live run prints PASS or FAIL per task with the session transcript path. Read the transcripts of failures. Needs `jq`.
-
-## Evals
-
-`evals/` holds a few cheap tasks drawn from real failures (answering before tool results exist, over-editing, stray files). Each `evals/tasks/*.json` has a `prompt`, a `setup` shell snippet and a `check` command that exits 0 when the result is right. Grading looks at the output state, not the path.
+`evals/` holds cheap tasks drawn from real failures: answering before tool results exist, over-editing, stray files, declaring done with failing tests, editing the wrong file, ignoring `AGENTS.md`, skipping the project check, and a failure that only shows at the end of long output. Each `evals/tasks/*.json` has a `prompt`, a `setup` shell snippet and a `check` command that exits 0 when the result is right. Grading looks at the output state, not the path.
 
 ```sh
 evals/run.sh --validate          # offline: confirm each check fails before the agent acts
 HARNESS_MODEL=anthropic/claude-sonnet-5-5 evals/run.sh [task ...]   # live, needs credentials
+evals/run.sh --repeat 5 [task ...]   # or EVAL_REPEAT=5: run each task 5 times
 ```
 
-The live run prints PASS or FAIL per task with the session transcript path. Read the transcripts of failures. Needs `jq`.
+The live run prints PASS or FAIL per run with the transcript path, the tool-call count (from the session log) and the cost (from the footer, when printed), then `3/5`-style pass counts per task and an overall summary. Models vary run to run, so compare pass counts over several repeats, not single runs. Read the transcripts of failures. Needs `jq`.
+
+Compaction has an offline probe: `cargo test -p harness probe_fixed_facts` builds a long synthetic conversation, runs the deterministic pieces (masking, file header, transcript, rebuild, twice) and asserts that the user's constraint, the last edited file and the `.harness/progress.md` note survive. The model-written summary is stubbed there. For a live probe, run a long session with a stated rule, an edit and a progress note, run `/compact` twice, then ask the agent to repeat the rule, the last file it edited and the progress notes.
 
 ## Development
 
