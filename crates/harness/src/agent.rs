@@ -15,6 +15,7 @@ use anyhow::{Result, bail};
 use hypo_core::{store::Connection, ui};
 use serde_json::{Value, json};
 use std::{
+    path::PathBuf,
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
@@ -210,13 +211,19 @@ impl Agent {
         self.sync_status();
         let cancel = interrupt::begin();
         let model = self.llm.model();
-        if compact::should_auto_compact(self.context_used, model.context_window, model.max_tokens)
-            && let Err(error) = self.compact(Compaction::Auto, &cancel)
-        {
-            term::note(&format!(
-                "  {}\n",
-                ui::yellow(&format!("compaction failed: {error:#}"))
-            ));
+        if compact::should_auto_compact(self.context_used, model.context_window, model.max_tokens) {
+            if let Err(error) = self.compact(Compaction::Auto, &cancel) {
+                term::note(&format!(
+                    "  {}\n",
+                    ui::yellow(&format!("compaction failed: {error:#}"))
+                ));
+            }
+        } else if compact::should_soft_mask(
+            self.context_used,
+            model.context_window,
+            model.max_tokens,
+        ) {
+            self.soft_mask();
         }
         self.turn_start = self.messages.len();
         let mut tool_calls = 0usize;
@@ -546,10 +553,35 @@ impl Agent {
         done
     }
 
+    /// Early stage: past 70% of the window, clear old tool output (no model call) when that is
+    /// worth a prompt-cache break.
+    fn soft_mask(&mut self) {
+        let root = PathBuf::from(self.log.cwd());
+        let cleared = compact::mask_old_results(
+            &mut self.messages,
+            compact::KEEP_TOOL_STEPS,
+            Some(&root),
+            compact::MIN_MASK_BYTES,
+        );
+        if cleared > 0 {
+            self.context_used = self.context_used.saturating_sub(cleared as u64 / 4);
+            term::note(&format!(
+                "  {}\n",
+                ui::dim("↯ Cleared old tool output (context past 70%)")
+            ));
+        }
+    }
+
     /// Stage 1 masks old tool outputs; stage 2 (unless masking got an auto compaction under
     /// the threshold) summarizes older turns with one model call. `Ok(false)` if nothing changed.
     fn compact(&mut self, kind: Compaction, cancel: &CancellationToken) -> Result<bool> {
-        let cleared = compact::mask_old_results(&mut self.messages, compact::KEEP_TOOL_STEPS);
+        let root = PathBuf::from(self.log.cwd());
+        let cleared = compact::mask_old_results(
+            &mut self.messages,
+            compact::KEEP_TOOL_STEPS,
+            Some(&root),
+            compact::MIN_MASK_BYTES,
+        );
         let model = self.llm.model();
         // Rough estimate (4 bytes per token) of the prompt after masking.
         let estimate = self.context_used.saturating_sub(cleared as u64 / 4);
@@ -605,7 +637,8 @@ impl Agent {
         }
         let prompts = compact::user_prompts(&self.messages[..split]);
         let tail = self.messages.split_off(split);
-        self.messages = compact::rebuild(&summary, &prompts, tail);
+        let progress = compact::read_progress(&root);
+        self.messages = compact::rebuild(&summary, &prompts, progress.as_deref(), tail);
         self.turn_start = self.turn_start.saturating_sub(split) + 2;
         self.context_used = 0;
         term::note(&format!(
