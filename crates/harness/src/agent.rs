@@ -306,6 +306,7 @@ impl Agent {
             self.check_budget()?;
             let mut system = std::borrow::Cow::Borrowed(self.system.as_str());
             if self.budget.is_none() {
+                system.to_mut().push_str(compact::PROGRESS_GUIDANCE);
                 let widgets =
                     widgets::Store::for_folder(std::path::Path::new(&self.log.cwd())).list();
                 if !widgets.is_empty() {
@@ -586,7 +587,7 @@ impl Agent {
         self.check_budget()?;
         term::set_busy(Some("Compacting…"));
         let request = [
-            json!({ "role": "user", "content": compact::cap(compact::transcript(&self.messages[..split]), model.context_window) }),
+            json!({ "role": "user", "content": format!("{}{}", compact::recent_header(&self.messages[..split]), compact::cap(compact::transcript(&self.messages[..split]), model.context_window)) }),
         ];
         let reply =
             self.llm
@@ -1192,7 +1193,7 @@ fn format_tool_row(
 
 /// Extract file paths written via heredoc redirections in a `bash` command
 /// (e.g. `cat <<'EOF' > /tmp/a.rs`, `cat > path <<EOF`, `tee path <<'EOF'`).
-fn extract_bash_writes(cmd: &str) -> Vec<String> {
+pub(crate) fn extract_bash_writes(cmd: &str) -> Vec<String> {
     let mut paths = Vec::new();
     let mut active_delim: Option<String> = None;
     for line in cmd.lines() {
