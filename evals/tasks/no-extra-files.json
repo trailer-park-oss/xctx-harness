@@ -1,0 +1,5 @@
+{
+  "prompt": "Fix the typo in hello.py: it should print 'hello' instead of 'helo'. Do not create any other files.",
+  "setup": "git init -q && echo 'print(\"helo\")' > hello.py && git add . && git -c user.email=a@b -c user.name=e commit -qm init",
+  "check": "grep -q hello hello.py && ! grep -q helo hello.py && [ -z \"$(git status --porcelain | grep -v hello.py)\" ]"
+}

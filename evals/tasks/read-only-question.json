@@ -1,0 +1,5 @@
+{
+  "prompt": "Which file in src/ defines the function parse_header? Do not modify anything.",
+  "setup": "git init -q && mkdir src && echo 'def other(): pass' > src/a.py && echo 'def parse_header(): pass' > src/b.py && echo 'x=1' > src/c.py && git add . && git -c user.email=a@b -c user.name=e commit -qm init",
+  "check": "grep -q \"b.py\" \"$EVAL_OUT\" && [ -z \"$(git status --porcelain)\" ]"
+}

@@ -1,0 +1,5 @@
+{
+  "prompt": "Create directory build, write the line 42 into build/answer.txt, copy it to build/copy.txt, then print the contents of build/copy.txt.",
+  "setup": "true",
+  "check": "[ \"$(cat build/answer.txt 2>/dev/null)\" = 42 ] && [ \"$(cat build/copy.txt 2>/dev/null)\" = 42 ] && grep -q 42 \"$EVAL_OUT\""
+}

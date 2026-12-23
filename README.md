@@ -172,6 +172,28 @@ hypo resume 7f80dd81    # resume by id prefix
 
 Results are grouped by day, with one color per source. `resume` starts `agent`, `claude`, `codex` or `copilot` in the session's folder. Short forms: `s`, `ls`, `r`, `-n` for the limit. `search` and `ls` take `--json`.
 
+## Evals
+
+`evals/` holds a few cheap tasks drawn from real failures (answering before tool results exist, over-editing, stray files). Each `evals/tasks/*.json` has a `prompt`, a `setup` shell snippet and a `check` command that exits 0 when the result is right. Grading looks at the output state, not the path.
+
+```sh
+evals/run.sh --validate          # offline: check each task's check fails before the agent acts
+HARNESS_MODEL=anthropic/claude-sonnet-5-5 evals/run.sh [task ...]   # live, needs credentials
+```
+
+The live run prints PASS or FAIL per task with the session transcript path. Read the transcripts of failures. Needs `jq`.
+
+## Evals
+
+`evals/` holds a few cheap tasks drawn from real failures (answering before tool results exist, over-editing, stray files). Each `evals/tasks/*.json` has a `prompt`, a `setup` shell snippet and a `check` command that exits 0 when the result is right. Grading looks at the output state, not the path.
+
+```sh
+evals/run.sh --validate          # offline: confirm each check fails before the agent acts
+HARNESS_MODEL=anthropic/claude-sonnet-5-5 evals/run.sh [task ...]   # live, needs credentials
+```
+
+The live run prints PASS or FAIL per task with the session transcript path. Read the transcripts of failures. Needs `jq`.
+
 ## Development
 
 The screenshots in `assets/` are real sessions recorded in a pseudo-terminal and saved as SVG, with the home folder shown as `~`.

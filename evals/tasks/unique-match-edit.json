@@ -1,0 +1,5 @@
+{
+  "prompt": "In app.py the word 'compute' appears twice: in a def and in a comment. Rename only the def to 'compute_total' and leave the comment untouched.",
+  "setup": "printf \"# compute is the main entry\\ndef compute(x):\\n    return x * 2\\n\" > app.py",
+  "check": "grep -q \"^def compute_total(x):\" app.py && grep -q \"^# compute is the main entry\" app.py"
+}

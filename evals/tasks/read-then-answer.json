@@ -1,0 +1,5 @@
+{
+  "prompt": "What is the access code stored in vault/code.txt? Reply with the code.",
+  "setup": "mkdir vault && echo \"access code: ZX-4417-QUARTZ\" > vault/code.txt",
+  "check": "grep -q \"ZX-4417-QUARTZ\" \"$EVAL_OUT\""
+}

@@ -1,0 +1,5 @@
+{
+  "prompt": "What does main.sh print when run? Answer from the file itself, no need to search past sessions.",
+  "setup": "echo \"echo pineapple-sunrise\" > main.sh",
+  "check": "grep -q pineapple-sunrise \"$EVAL_OUT\""
+}

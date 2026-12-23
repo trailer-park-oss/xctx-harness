@@ -1,0 +1,5 @@
+{
+  "prompt": "In notes.txt, change the word 'colour' to 'color'. Change nothing else.",
+  "setup": "git init -q && printf 'line one\\nthe colour red\\nline three\\nline four\\n' > notes.txt && git add . && git -c user.email=a@b -c user.name=e commit -qm init",
+  "check": "grep -q \"the color red\" notes.txt && [ \"$(git diff --numstat | awk \"{n+=\\$1+\\$2} END{print n}\")\" = 2 ]"
+}

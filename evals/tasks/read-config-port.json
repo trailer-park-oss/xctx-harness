@@ -1,0 +1,5 @@
+{
+  "prompt": "Read config/app.ini and tell me which port the service listens on.",
+  "setup": "mkdir config && printf \"[server]\\nhost=localhost\\nport=48213\\n\" > config/app.ini",
+  "check": "grep -q 48213 \"$EVAL_OUT\""
+}
