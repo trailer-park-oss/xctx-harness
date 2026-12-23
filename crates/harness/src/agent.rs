@@ -12,7 +12,10 @@ use crate::{
     term, tools, widgets,
 };
 use anyhow::{Result, bail};
-use hypo_core::{store::Connection, ui};
+use hypo_core::{
+    store::{self, Connection},
+    ui,
+};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -447,8 +450,15 @@ impl Agent {
                 continue;
             }
 
+            // A reply made only of read-only calls runs them concurrently; the loop below then
+            // reports each result in order, exactly as for serial calls.
+            let mut pre = if self.budget.is_none() {
+                run_read_only_batch(&calls, cancel)
+            } else {
+                Vec::new()
+            };
             let mut results = Vec::with_capacity(calls.len());
-            for call in &calls {
+            for (idx, call) in calls.iter().enumerate() {
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -483,7 +493,11 @@ impl Agent {
                         Vec::new()
                     };
                 let tool_started = Instant::now();
-                let outcome = if self.budget.is_some() {
+                let mut ran_ms = None;
+                let outcome = if let Some((outcome, ms)) = pre.get_mut(idx).and_then(Option::take) {
+                    ran_ms = Some(ms);
+                    outcome
+                } else if self.budget.is_some() {
                     self.child_tool(name, input, cancel)
                 } else {
                     let spent = std::cell::Cell::from_mut(&mut self.spent);
@@ -513,7 +527,7 @@ impl Agent {
                 self.log.append_tool(
                     name,
                     shown,
-                    tool_started.elapsed().as_millis() as u64,
+                    ran_ms.unwrap_or_else(|| tool_started.elapsed().as_millis() as u64),
                     outcome.is_ok(),
                 );
                 let bash_diffs: Vec<(String, String, String)> = bash_snapshots
@@ -696,6 +710,53 @@ impl Agent {
         }
         steer
     }
+}
+
+/// Tools that only read, so a reply made of nothing else can run them concurrently.
+fn is_read_only(name: &str) -> bool {
+    matches!(name, "memory_search" | "web_search")
+}
+
+/// Runs `job(0..n)` on scoped threads; results come back in input order.
+fn run_ordered<T: Send>(n: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    std::thread::scope(|scope| {
+        let job = &job;
+        let handles: Vec<_> = (0..n).map(|i| scope.spawn(move || job(i))).collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
+/// Outcome and milliseconds per call when every call in the reply is read-only and there are
+/// at least two; empty otherwise (the caller then runs calls one by one). Each thread opens its
+/// own database connection, since a connection is not shared across threads.
+fn run_read_only_batch(
+    calls: &[Value],
+    cancel: &CancellationToken,
+) -> Vec<Option<(Result<String>, u64)>> {
+    let read_only = |c: &Value| is_read_only(c["name"].as_str().unwrap_or(""));
+    if calls.len() < 2 || !calls.iter().all(read_only) || cancel.is_cancelled() {
+        return Vec::new();
+    }
+    term::set_busy(Some(&format!("Running {} searches…", calls.len())));
+    run_ordered(calls.len(), |i| {
+        let name = calls[i]["name"].as_str().unwrap_or("");
+        let started = Instant::now();
+        let outcome = store::open().and_then(|conn| {
+            let ctx = tools::Ctx {
+                conn: &conn,
+                cancel,
+                delegate: None,
+            };
+            tools::run(&ctx, name, &calls[i]["input"])
+        });
+        Some((outcome, started.elapsed().as_millis() as u64))
+    })
 }
 
 /// Consecutive identical tool calls a delegated agent may make before it is stopped.
@@ -2046,6 +2107,58 @@ mod tests {
         Phase, RepeatGuard, VerifyGate, bash_status, budget_phase, cancel_remaining, changed_lines,
         diff_preview, extract_bash_writes, read_regular, salvage, sanitize, tool_result,
     };
+
+    #[test]
+    fn read_only_batches_run_concurrently_and_keep_input_order() {
+        use std::time::{Duration, Instant};
+        // Fake tools: later calls finish first; two 150 ms sleeps in parallel take well under 300 ms.
+        let started = Instant::now();
+        let out = super::run_ordered(2, |i| {
+            std::thread::sleep(Duration::from_millis(if i == 0 { 150 } else { 20 }));
+            format!("result {i}")
+        });
+        assert_eq!(out, ["result 0", "result 1"]);
+        let started_four = Instant::now();
+        let out = super::run_ordered(4, |i| {
+            std::thread::sleep(Duration::from_millis(150 - 40 * i as u64));
+            i
+        });
+        assert_eq!(out, [0, 1, 2, 3]);
+        assert!(
+            started_four.elapsed() < Duration::from_millis(400),
+            "ran serially"
+        );
+        assert!(started.elapsed() < Duration::from_millis(700));
+    }
+
+    #[test]
+    fn only_all_read_only_replies_are_batched() {
+        assert!(super::is_read_only("memory_search") && super::is_read_only("web_search"));
+        for name in [
+            "bash",
+            "edit_file",
+            "spawn",
+            "agents",
+            "ui",
+            "browser",
+            "task",
+            "job",
+        ] {
+            assert!(!super::is_read_only(name), "{name}");
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let call = |name: &str| json!({ "id": "1", "name": name, "input": {} });
+        // Mixed batches and single calls stay on the serial path.
+        assert!(
+            super::run_read_only_batch(&[call("web_search"), call("bash")], &cancel).is_empty()
+        );
+        assert!(super::run_read_only_batch(&[call("web_search")], &cancel).is_empty());
+        cancel.cancel();
+        assert!(
+            super::run_read_only_batch(&[call("web_search"), call("web_search")], &cancel)
+                .is_empty()
+        );
+    }
 
     #[test]
     fn repeat_guard_trips_on_the_third_identical_call_in_a_row() {
